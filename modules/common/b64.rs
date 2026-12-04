@@ -4,11 +4,6 @@
 //! host suites under `tests/harness`, which pin it against
 //! `base64ct::Base64UrlUnpadded`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Encoded length for `n` input bytes (unpadded).

@@ -14,11 +14,6 @@
 //! from the same secret, so the two derivations sit together where the label
 //! is visibly the only thing between them.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::b64;
 use crate::jwk::{JwkRecord, Sha256Fn};
 

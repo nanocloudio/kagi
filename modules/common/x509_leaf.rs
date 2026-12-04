@@ -26,11 +26,6 @@
 //! Pure `no_std`; signature verification is injected as the credential
 //! suites' `VerifyFn`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Verify a signature: `(suite, public_key, message, signature)`, by the
 /// credential suite's convention (ES256 hashes, Ed25519 signs whole).
 pub type VerifyFn = fn(u16, &[u8], &[u8], &[u8]) -> bool;

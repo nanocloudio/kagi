@@ -15,12 +15,6 @@
 //! RFC 8032 EdDSA), so no runtime entropy is needed.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -36,21 +30,21 @@ use fluxor_sdk::crypto::sha256::*;
 // ed25519 references Sha512 (sha384.rs) and helpers from p256.rs.
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/key_custody.rs"]
-mod key_custody;
+pub mod key_custody;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 
 // The fluxor key_vault capability surface (opcodes / key_types). When a
 // backend is present the signing key lives in it (kernel static slots on the
@@ -125,7 +119,7 @@ struct KeySlot {
     /// The vault-held key itself, once opened — including the public half
     /// it exported, which this module is the only component able to learn.
     key: issuer_key::IssuerKey,
-    /// The vault could not open the key yet (`E_AGAIN`: its persistent
+    /// The vault could not open the key yet (`answer::RETRY`: its persistent
     /// store is not ready): the slot is kept and the open asked again each
     /// step, and nothing mints under it until it opens.
     awaiting: bool,
@@ -226,14 +220,10 @@ struct ModuleState {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`token_mint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -577,7 +567,7 @@ fn fill_slot(slot: &mut KeySlot, rec: &auth_wire::KeyRecord<'_>) -> bool {
     slot.kid[..rec.kid.len()].copy_from_slice(rec.kid);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "both lengths bounded immediately above"
+        reason = "both lengths bounded immediately above (`slot.issuer_len`)"
     )]
     {
         slot.issuer_len = rec.issuer.len() as u8;
@@ -625,7 +615,7 @@ unsafe fn apply_key_add(s: &mut ModuleState, sys: &SyscallTable, rec: &auth_wire
 }
 
 /// Open slot `i`'s key and settle the slot on the answer: open, awaiting
-/// another try (`E_AGAIN`), or emptied. A key that cannot be opened is not
+/// another try (`answer::RETRY`), or emptied. A key that cannot be opened is not
 /// a key: left un-live rather than kept as a configured-looking slot that
 /// refuses every mint.
 ///
@@ -635,7 +625,7 @@ unsafe fn apply_key_add(s: &mut ModuleState, sys: &SyscallTable, rec: &auth_wire
 unsafe fn settle_slot_open(s: &mut ModuleState, sys: &SyscallTable, i: usize) {
     match open_slot_key(s, sys, i) {
         0 => s.keys[i].awaiting = false,
-        E_AGAIN => s.keys[i].awaiting = true,
+        answer::RETRY => s.keys[i].awaiting = true,
         _ => s.keys[i] = KeySlot::empty(),
     }
 }

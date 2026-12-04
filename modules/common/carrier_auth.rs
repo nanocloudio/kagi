@@ -17,11 +17,6 @@
 //! The including module provides `cert_bound_identity`, `spiffe` and
 //! `x509_leaf` at its root.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::cert_bound_identity as cbi;
 use crate::spiffe;
 use crate::x509_leaf;

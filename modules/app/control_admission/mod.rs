@@ -55,12 +55,6 @@
 //! surface rather than a choice made here.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -72,15 +66,15 @@ use fluxor_rt::*;
 // `chan` reads message envelopes, so it needs `auth_wire` alongside it even
 // though this module speaks wave's admission wire rather than kagi's.
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 
 // wave's admission wire, mounted from the materialised `wave-common` tree
 // rather than restated here. A second copy of a wire definition is how two
 // repos come to disagree about a layout neither can check for the other.
 #[path = "../../../target/fluxor/wave-common/ws_admit.rs"]
-mod ws_admit;
+pub mod ws_admit;
 
 use ws_admit::{
     parse_ws_admit_request, write_ws_admit_decision, WS_ADMIT_ACCEPT, WS_ADMIT_REJECT,
@@ -105,13 +99,21 @@ const PEER_OFF_SESSION: usize = 0;
 const PEER_OFF_RESULT: usize = 4;
 const PEER_OFF_FLAGS: usize = 24;
 const PEER_OFF_FP_LEN: usize = 29;
-/// `verification_flags` bits this gate insists on. A chain that was
-/// validated and a key whose possession was proved are the two facts that
-/// make a fingerprint mean anything: without the first the fingerprint is
-/// from an untrusted certificate, and without the second it is from a
-/// certificate the peer merely copied.
+/// `verification_flags` bits this gate insists on. A key whose possession
+/// was proved, and a key that was authenticated, are the two facts that make
+/// a fingerprint mean anything: without the first it is from a certificate
+/// the peer merely copied, and without the second it is from a certificate
+/// anyone could present. `tls` authenticates the key by validating its chain
+/// to a configured anchor (the CA profiles) or by matching it against a
+/// configured pin (the `pinned` profile); either serves, because this gate
+/// consumes the key hash and never a name. A pin authenticates a key, not a
+/// name, so a gate that read the principal would additionally require the
+/// chain.
 const PEER_CHECK_CHAIN: u32 = 0x0000_0001;
 const PEER_CHECK_KEY_POSSESSION: u32 = 0x0000_0010;
+const PEER_CHECK_PINNED: u32 = 0x0000_0020;
+/// The checks that authenticate a key: a validated chain or a matched pin.
+const PEER_CHECK_AUTHENTICATED: u32 = PEER_CHECK_CHAIN | PEER_CHECK_PINNED;
 /// A SHA-256 fingerprint of the peer leaf's subject key.
 const MAX_SVID: usize = 32;
 
@@ -165,8 +167,6 @@ impl Peer {
 #[derive(Clone, Copy)]
 struct Pending {
     conn: u32,
-    path: [u8; MAX_PATH],
-    path_len: u8,
     waited: u16,
     live: bool,
 }
@@ -175,8 +175,6 @@ impl Pending {
     const fn zero() -> Self {
         Self {
             conn: 0,
-            path: [0u8; MAX_PATH],
-            path_len: 0,
             waited: 0,
             live: false,
         }
@@ -277,14 +275,10 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`control_admission::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -412,12 +406,13 @@ unsafe fn drain_peer_identities(s: &mut ModuleState, sys: &SyscallTable) {
             s.buf[at + PEER_OFF_FLAGS + 3],
         ]);
         // Not "the result byte says OK", but "the checks that make a
-        // fingerprint meaningful actually ran". A result of OK with the
-        // chain unchecked would be a peer this gate has no reason to trust,
-        // and the record exists precisely so that is expressible.
+        // fingerprint meaningful actually ran". A result of OK with the key
+        // neither chained to an anchor nor matched to a pin would be a peer
+        // this gate has no reason to trust, and the record exists precisely
+        // so that is expressible.
         let verified = s.buf[at + PEER_OFF_RESULT] == PEER_RESULT_OK
-            && (flags & PEER_CHECK_CHAIN) != 0
-            && (flags & PEER_CHECK_KEY_POSSESSION) != 0;
+            && (flags & PEER_CHECK_KEY_POSSESSION) != 0
+            && (flags & PEER_CHECK_AUTHENTICATED) != 0;
         let svid_len = usize::from(s.buf[at + PEER_OFF_FP_LEN]).min(MAX_SVID);
         let svid_at = at + PEER_FIXED;
         if svid_at + svid_len > n {
@@ -516,7 +511,7 @@ unsafe fn drain_admissions(s: &mut ModuleState, sys: &SyscallTable) {
 
         match lookup(s, view.conn) {
             Some(idx) => decide(s, sys, view.conn, idx),
-            None => hold(s, view.conn, &path[..path_len]),
+            None => hold(s, view.conn),
         }
     }
 }
@@ -550,21 +545,16 @@ unsafe fn service_pending(s: &mut ModuleState, sys: &SyscallTable) {
     }
 }
 
-/// Hold a request whose identity has not arrived.
-fn hold(s: &mut ModuleState, conn: u32, path: &[u8]) {
+/// Hold a request whose identity has not arrived: its path is already
+/// checked, so only the connection waits.
+fn hold(s: &mut ModuleState, conn: u32) {
     let Some(slot) = s.pending.iter().position(|p| !p.live) else {
         // No room to wait. The request is simply not answered here; wave's
         // own admission timeout closes it, which is a refusal.
         return;
     };
-    let mut buf = [0u8; MAX_PATH];
-    let n = path.len().min(MAX_PATH);
-    buf[..n].copy_from_slice(&path[..n]);
     s.pending[slot] = Pending {
         conn,
-        path: buf,
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_PATH")]
-        path_len: n as u8,
         waited: 0,
         live: true,
     };

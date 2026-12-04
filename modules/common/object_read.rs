@@ -1,11 +1,11 @@
 //! A `storage.object` read that may have to wait, held across steps.
 //!
-//! The contract lets `GET`, `HEAD` and `RANGE_GET` answer `EAGAIN`: not
+//! The contract lets `GET`, `HEAD` and `RANGE_GET` answer `RETRY`: not
 //! yet, ask again. That answer is not absence and not failure, and a
 //! consumer that reports it as either decides something the store never
 //! said — on the board, where lattice's store really does answer it, an
-//! `EAGAIN` read as `ST_UNAVAILABLE` refuses a credential against a record
-//! that exists, and one read as `ENXIO` would issue against a record that
+//! `RETRY` read as `ST_UNAVAILABLE` refuses a credential against a record
+//! that exists, and one read as `NOT_FOUND` would issue against a record that
 //! is merely slow.
 //!
 //! So a read is a step machine, and this fragment is its decisions, kept
@@ -13,12 +13,12 @@
 //! that waits on demand. Three stages, in the module note's order — `HEAD`
 //! for the etag, `GET` for a handle, `RANGE_GET` for the body:
 //!
-//! - `HEAD` `EAGAIN`: nothing was written. Ask `HEAD` again on a later step.
-//! - `GET` `EAGAIN`: no handle was opened. Ask `GET` again on a later step;
+//! - `HEAD` `RETRY`: nothing was written. Ask `HEAD` again on a later step.
+//! - `GET` `RETRY`: no handle was opened. Ask `GET` again on a later step;
 //!   the `HEAD` already answered stands, because a writer landing in the
 //!   gap pairs a stale etag with a fresh value, which only fails the
 //!   caller's next compare-and-swap.
-//! - `RANGE_GET` `EAGAIN`: nothing was copied and the handle stays valid.
+//! - `RANGE_GET` `RETRY`: nothing was copied and the handle stays valid.
 //!   The handle is HELD and the same `RANGE_GET` asked again on a later
 //!   step — never a second `GET`, which abandons the fetch in flight and,
 //!   against a provider serving one fetch per handle, never terminates.
@@ -29,17 +29,9 @@
 //! only move forward, so a step never spins on a provider that frees room
 //! only between steps.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
+// `RETRY` from a read: not yet, ask again. `NOT_FOUND`: the key is absent.
+use crate::abi::registry::answer::{NOT_FOUND, RETRY};
 use crate::auth_wire;
-
-/// `EAGAIN` from a read: not yet, ask again.
-pub const EAGAIN: i32 = -11;
-/// `ENXIO`: the key is absent.
-pub const ENXIO: i32 = -6;
 
 const STAGE_IDLE: u8 = 0;
 const STAGE_HEAD: u8 = 1;
@@ -59,17 +51,17 @@ pub enum HeadView {
 
 /// The provider, as a read sees it. Each method is ONE ask.
 pub trait ObjectReads {
-    /// `HEAD` the read's key: bytes written, or a negative errno.
+    /// `HEAD` the read's key: bytes written, or a negative answer.
     fn head(&mut self) -> i32;
     /// Judge the `HEAD` record `head` just answered with `n` bytes.
     fn view(&mut self, n: usize) -> HeadView;
     /// Parse only the etag out of the `HEAD` record just answered: its
     /// length, or `None` when it does not parse.
     fn etag(&mut self, n: usize) -> Option<usize>;
-    /// `GET` the read's key: a handle, or a negative errno.
+    /// `GET` the read's key: a handle, or a negative answer.
     fn open(&mut self) -> i32;
     /// `RANGE_GET` `len` bytes from offset 0 of `handle` into the caller's
-    /// value buffer: bytes copied, or a negative errno.
+    /// value buffer: bytes copied, or a negative answer.
     fn range(&mut self, handle: i32, len: usize) -> i32;
     /// `CLOSE` `handle`.
     fn close(&mut self, handle: i32);
@@ -147,13 +139,13 @@ impl ObjectRead {
     pub fn step<P: ObjectReads>(&mut self, p: &mut P, cap: usize) -> Read {
         if self.stage == STAGE_HEAD {
             let rc = p.head();
-            if rc == EAGAIN {
+            if rc == RETRY {
                 return Read::Held;
             }
             if rc < 0 {
                 return self.end(
                     p,
-                    if rc == ENXIO {
+                    if rc == NOT_FOUND {
                         Read::Absent
                     } else {
                         Read::Unavailable
@@ -177,7 +169,7 @@ impl ObjectRead {
         }
         if self.stage == STAGE_GET {
             let h = p.open();
-            if h == EAGAIN {
+            if h == RETRY {
                 return Read::Held;
             }
             if h < 0 {
@@ -188,7 +180,7 @@ impl ObjectRead {
         }
         if self.stage == STAGE_RANGE {
             let n = p.range(self.handle, self.want);
-            if n == EAGAIN {
+            if n == RETRY {
                 // Nothing copied; the handle stays valid and is kept.
                 return Read::Held;
             }
@@ -212,7 +204,7 @@ impl ObjectRead {
 /// chain a compare-and-swap without another round trip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Etag {
-    /// The `HEAD` answered `EAGAIN`: the write's reply is held, unsent, and
+    /// The `HEAD` answered `RETRY`: the write's reply is held, unsent, and
     /// the `HEAD` asked again on a later step. An `ST_OK` with an empty
     /// etag would tell the caller there is nothing to chain against.
     Held,
@@ -225,7 +217,7 @@ pub enum Etag {
 /// Ask the post-write `HEAD` once.
 pub fn etag_after_write<P: ObjectReads>(p: &mut P) -> Etag {
     let rc = p.head();
-    if rc == EAGAIN {
+    if rc == RETRY {
         return Etag::Held;
     }
     match usize::try_from(rc) {

@@ -36,11 +36,6 @@
 //!   against the CA's key). Every fact is one this authority observed; one
 //!   it has not observed answers not-ready, never ready.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::auth_wire;
 use crate::spiffe;
 use crate::state_wire;
@@ -300,10 +295,6 @@ impl Config {
         self.hosts[self.host_count] = EnrolledHost { id, public };
         self.host_count += 1;
         true
-    }
-
-    fn issuer(&self) -> &[u8] {
-        self.issuer.get(..self.issuer_len).unwrap_or(&[])
     }
 }
 

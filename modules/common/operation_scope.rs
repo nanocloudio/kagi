@@ -78,11 +78,6 @@
 //! The signature covers every byte before the signature field, suite
 //! included; the `OPERATION_SCOPE` profile's key signs nothing else.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 pub type Sha256Fn = fn(&[u8], &mut [u8; 32]);
 pub type VerifyFn = fn(u16, &[u8], &[u8], &[u8]) -> bool;
 

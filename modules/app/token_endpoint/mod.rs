@@ -52,12 +52,6 @@
 //! what the issuer has since been told.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -68,37 +62,33 @@ use fluxor_rt::*;
 
 // ed25519 references Sha512 (sha384.rs) and helpers from p256.rs, and p256
 // pulls in hmac + both hash widths, so the include set is the full chain.
-use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/dpop.rs"]
-mod dpop;
+pub mod dpop;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 
 use typed_exchange::Answer;
 
 use auth_wire::{ExtraClaims, MintRequest};
-
-/// `module_step` return code for "did work, step me again".
-const STEP_DID_WORK: i32 = 2;
 
 /// The exchange contract's method byte for `POST`.
 const METHOD_POST: u8 = http::method::POST;
@@ -298,14 +288,10 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`token_endpoint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -729,7 +715,10 @@ unsafe fn handle_request(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
     entry.ttl = ttl;
     entry.aud[..aud_len].copy_from_slice(&aud[..aud_len]);
     entry.scope[..scope_len].copy_from_slice(&scope[..scope_len]);
-    #[expect(clippy::cast_possible_truncation, reason = "each bounded by MAX_FIELD")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each bounded by MAX_FIELD (`entry.aud_len`)"
+    )]
     {
         entry.aud_len = aud_len as u16;
         entry.scope_len = scope_len as u16;
@@ -952,11 +941,6 @@ unsafe fn dispatch_mint(s: &mut ModuleState, sys: &SyscallTable, entry: &Pending
     next.call = call;
     next.live = true;
     s.pending[index] = next;
-}
-
-/// The `Sha256Fn` shape the fragments take, over the SDK's hasher.
-fn sha256_into(data: &[u8], out: &mut [u8; 32]) {
-    *out = sha256(data);
 }
 
 /// A header field's value by its lowercase name, from the request meta.

@@ -17,12 +17,6 @@
 //! against its `iat`/`exp` claims (60s skew) before `OK`.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -43,17 +37,17 @@ use fluxor_sdk::crypto::ml_dsa::*;
 include!("../../common/sdk_bridge.rs");
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 
 use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
@@ -158,7 +152,7 @@ fn fill_key(slot: &mut VerifyKey, rec: &auth_wire::KeyRecord<'_>) -> bool {
     slot.pubkey[..rec.key_ref.len()].copy_from_slice(rec.key_ref);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "all three lengths bounded immediately above"
+        reason = "all three lengths bounded immediately above (`token_verify::slot.issuer_len`)"
     )]
     {
         slot.issuer_len = rec.issuer.len() as u8;
@@ -211,10 +205,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

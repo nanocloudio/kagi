@@ -18,11 +18,6 @@
 //! resolves because every consumer mounts `auth_wire.rs` at the crate
 //! root as `mod auth_wire`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::auth_wire::{ENVELOPE, MAX_PAYLOAD};
 
 /// `channel_poll` event bits (mirror `runtime.rs::POLL_IN/POLL_OUT`;
@@ -59,7 +54,7 @@ pub unsafe fn can_write(sys: &crate::abi::SyscallTable, chan: i32) -> bool {
 
 /// Write a complete envelope (header + payload) into a channel as ONE
 /// `channel_write`. Returns bytes written (`ENVELOPE + payload.len()`)
-/// on success, 0 when the frame did not fit, or a negative errno.
+/// on success, 0 when the frame did not fit, or a negative answer.
 ///
 /// Why one write, not two: fluxor FIFO channels are byte rings whose
 /// `channel_write` is all-or-nothing. Writing the header and payload as
@@ -95,9 +90,9 @@ pub unsafe fn channel_write_msg(
     buf[1..3].copy_from_slice(&len.to_le_bytes());
     buf[ENVELOPE..total].copy_from_slice(payload);
     let w = (sys.channel_write)(chan, buf.as_ptr(), total);
-    // Compare SIGNED: a negative errno cast to usize would read as a
+    // Compare SIGNED: a negative answer cast to usize would read as a
     // huge success. Anything that didn't fully land is a failure; pass
-    // negative errnos through so callers can tell full-vs-error.
+    // negative answers through so callers can tell full-vs-error.
     if w < total as i32 {
         return if w < 0 { w } else { 0 };
     }

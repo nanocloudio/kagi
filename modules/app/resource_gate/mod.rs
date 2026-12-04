@@ -39,12 +39,6 @@
 //! than silently ignored at admission.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -67,19 +61,19 @@ include!("../../common/sdk_bridge.rs");
 /// wire it reads cannot mount two copies of one vocabulary.
 use auth_wire::assurance;
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/device_auth.rs"]
-mod device_auth;
+pub mod device_auth;
 
 /// The request collector sizes its header block from what a device presents,
 /// and it restates that size rather than importing this module. This is what
@@ -90,28 +84,20 @@ const _: () = assert!(
     "a presented credential must fit the request collector's header block"
 );
 #[path = "../../common/dpop.rs"]
-mod dpop;
+pub mod dpop;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/verify_keyset.rs"]
-mod verify_keyset;
+pub mod verify_keyset;
 
 use assurance::AssuranceLevel;
 
-/// `module_step` return code for "did work, step me again".
-///
-/// `1` would retire the module for the life of the process after its first
-/// answer, so a module that serves many requests reports `Burst`.
-const STEP_DID_WORK: i32 = 2;
-
-/// SEC1 uncompressed P-256 points are 65 bytes — the widest key we store.
-const MAX_PUBKEY_LEN: usize = 65;
 /// Clock skew (seconds) tolerated on the access token's `iat`.
 const CLOCK_SKEW_SECS: u64 = 60;
 /// Freshness window (seconds) for a DPoP proof's `iat`.
@@ -324,14 +310,10 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`resource_gate::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -792,12 +774,6 @@ fn copy_into(value: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     out[..value.len()].copy_from_slice(value);
     Some(value.len())
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn trim(mut bytes: &[u8]) -> &[u8] {

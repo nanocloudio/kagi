@@ -17,12 +17,6 @@
 //! answers `NO_CLOCK`. No params, no keys: this module signs nothing.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -35,23 +29,22 @@ use fluxor_sdk::crypto::rsa::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/rpki.rs"]
-mod rpki;
+pub mod rpki;
 #[path = "../../common/rsc_verify.rs"]
-mod rsc_verify;
+pub mod rsc_verify;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 
 use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
 use rsc_verify as rv;
 
-const STEP_DID_WORK: i32 = 2;
 /// A VERIFY runs up to a dozen RSA verifications: one request a step.
 const MAX_REQS_PER_STEP: usize = 1;
 const MAX_EXCHANGES: usize = 2;
@@ -99,10 +92,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

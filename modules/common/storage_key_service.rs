@@ -49,11 +49,6 @@
 //! is it audited as allowed and answered. A retry of an erasure that stopped
 //! part-way finds the erasure record and runs the rest again.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::auth_wire;
 use crate::key_vault::share;
 use crate::state_wire;
@@ -1076,6 +1071,12 @@ impl Service {
             Refusal::LedgerUnavailable
         };
         finish(&mut cx, op, Err(refusal));
+    }
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

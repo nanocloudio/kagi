@@ -113,11 +113,6 @@
 //! The attachment id is the anti-replay id of the release that began the
 //! attachment; every renewal in the chain carries it forward.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::key_vault::share;
 
 /// SHA-256, into a caller's buffer.
@@ -1163,7 +1158,7 @@ pub struct Release {
 /// recovery ticket when `req.kind` is [`kind::RECOVERY`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is one independently read fact the decision rests on"
+    reason = "each argument is one independently read fact the decision rests on (`decide_release`)"
 )]
 pub fn decide_release(
     sha: Sha256Fn,
@@ -1378,7 +1373,7 @@ pub enum Chain {
 /// follows it; neither is this function's.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is one independently read fact the decision rests on"
+    reason = "each argument is one independently read fact the decision rests on (`decide_renewal`)"
 )]
 pub fn decide_renewal(
     sha: Sha256Fn,

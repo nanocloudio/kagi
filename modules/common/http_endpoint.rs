@@ -17,11 +17,6 @@
 //!
 //! Pure `no_std`, no syscalls.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use crate::abi::contracts::exchange_http::{self as http, Http};
 

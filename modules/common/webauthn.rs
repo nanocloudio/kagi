@@ -28,11 +28,6 @@
 //! do not, because the credential's trust comes from the enrollment that
 //! bound it, not from its manufacturer.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::cbor::{CborError, Reader};
 use crate::jose;
 use crate::jwk::Sha256Fn;

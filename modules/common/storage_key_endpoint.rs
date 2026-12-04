@@ -148,3 +148,9 @@ impl Table {
         self.slots.iter().filter(|s| s.used).count()
     }
 }
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}

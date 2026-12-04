@@ -19,11 +19,6 @@
 //! AAD = `id || 0x00 || version_id` — binds ciphertext to its identity so
 //! records can't be swapped between ids/versions undetected.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 pub const MAGIC: [u8; 4] = *b"KSR1";
 pub const SUITE_AES256_GCM: u8 = 1;
 pub const NONCE_LEN: usize = 12;
@@ -88,7 +83,7 @@ pub fn seal_into(
     o += 1;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "lengths bounded by MAX_ID above"
+        reason = "lengths bounded by MAX_ID above (`out[o] in seal_into`)"
     )]
     {
         out[o] = id.len() as u8;
@@ -98,7 +93,7 @@ pub fn seal_into(
     o += id.len();
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "lengths bounded by MAX_ID above"
+        reason = "lengths bounded by MAX_ID above (`out[o]`)"
     )]
     {
         out[o] = version_id.len() as u8;

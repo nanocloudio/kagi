@@ -31,12 +31,6 @@
 //! creation names.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -50,24 +44,23 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 use abi::contracts::key_vault;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/storage_key.rs"]
-mod storage_key;
+pub mod storage_key;
 #[path = "../../common/storage_key_service.rs"]
-mod storage_key_service;
+pub mod storage_key_service;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 
 use storage_key as sk;
 use storage_key::Refusal;
 use storage_key_service as svc;
 
-const STEP_DID_WORK: i32 = 2;
 /// One order per step: an order is a signature verification and a vault
 /// rewrap, two P-256 agreements.
 const MAX_ORDERS_PER_STEP: usize = 1;
@@ -104,7 +97,7 @@ struct ModuleState {
     /// The recovery key's vault handle, or -1.
     handle: i32,
     /// The recovery key is still to be opened: the vault is asked on each
-    /// step until it answers anything but `EAGAIN`, and orders wait meanwhile.
+    /// step until it answers anything but `RETRY`, and orders wait meanwhile.
     key_pending: u8,
     public: [u8; sk::PUBLIC_LEN],
     thumbprint: [u8; 32],
@@ -173,14 +166,10 @@ fn verify_suite(suite: u16, public: &[u8], message: &[u8], signature: &[u8]) -> 
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`storage_custodian::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -234,7 +223,7 @@ pub extern "C" fn module_new(
             // A fourth custodian is not a custodian of a 2-of-3 set.
             s.index = NOT_A_CUSTODIAN;
         }
-        // Opened from the step: the vault answers `EAGAIN` until its image has
+        // Opened from the step: the vault answers `RETRY` until its image has
         // loaded, and a key that may already be there must not be made anew.
         s.key_pending = u8::from(s.label_len > 0);
 
@@ -244,7 +233,7 @@ pub extern "C" fn module_new(
 }
 
 /// Open (or on first start, generate) the recovery key under its label.
-/// Kept pending while the vault answers `EAGAIN`; any other answer settles it.
+/// Kept pending while the vault answers `RETRY`; any other answer settles it.
 ///
 /// # Safety
 ///
@@ -282,7 +271,7 @@ unsafe fn open_recovery_key(s: &mut ModuleState, sys: &SyscallTable) {
         s.public.as_mut_ptr(),
         s.public.len(),
     );
-    if h == abi::errno::EAGAIN {
+    if h == abi::answer::RETRY {
         return;
     }
     s.key_pending = 0;

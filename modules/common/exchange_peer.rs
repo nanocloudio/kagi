@@ -12,11 +12,6 @@
 //! peer of any other length is treated as no peer — never as a shorter
 //! identity.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::abi::contracts::exchange::{self as x, ExchangeId};
 use crate::abi::contracts::exchange_http::Http;
 

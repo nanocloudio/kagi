@@ -6,16 +6,10 @@
 //! shared `secret_record` envelope, held in a fixed in-memory table, and
 //! persisted as a single rewrite-on-change file (`secrets/store.bin`)
 //! via the FS contract. Degrades silently to memory-only when no FS
-//! provider is present; on FS E_AGAIN (provider still initialising) it
+//! provider is present; on FS answer::RETRY (provider still initialising) it
 //! waits and retries next step.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -31,13 +25,13 @@ use fluxor_sdk::crypto::aes_gcm::*;
 use fluxor_sdk::crypto::hmac::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/secret_derive.rs"]
-mod secret_derive;
+pub mod secret_derive;
 #[path = "../../common/secret_record.rs"]
-mod secret_record;
+pub mod secret_record;
 
 use auth_wire::{PayloadReader, PayloadWriter};
 
@@ -52,18 +46,14 @@ const FS_WRITE: u32 = abi::registry::fs::WRITE;
 /// contract; store-file creation needs the write tier.
 const FS_OPEN_CREATE: u32 = abi::registry::fs::OPEN_CREATE;
 
-/// FS E_AGAIN: not now, nothing consumed (mount not up, data not yet
-/// cached, device busy). Distinct from a hard error (ENODEV/ENOSYS = no
-/// provider): on E_AGAIN we ask again next step rather than degrading
-/// to memory-only.
-const FS_E_AGAIN: i32 = -11;
-/// FS E_INPROGRESS: taken, not yet decided (FSYNC, OPEN_CREATE). Re-ask
-/// the byte-identical request on a later step; the answer is the decision.
-const FS_E_INPROGRESS: i32 = -36;
-
-/// Neither answer is a failure, end of data or absence.
+/// Neither answer is a failure, end of data or absence. `RETRY`: not now,
+/// nothing consumed (mount not up, data not yet cached, device busy), distinct
+/// from a hard error (`NO_DEVICE`/`UNKNOWN_OP` = no provider): ask again next
+/// step rather than degrading to memory-only. `IN_PROGRESS`: taken, not yet
+/// decided (FSYNC, OPEN_CREATE); re-ask the byte-identical request on a later
+/// step, the answer is the decision.
 const fn fs_pending(rc: i32) -> bool {
-    rc == FS_E_AGAIN || rc == FS_E_INPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 /// Store-file rewrite stages (`persist_stage`). The rewrite is a step
@@ -203,10 +193,6 @@ struct ModuleState {
 fluxor_rt::module_facts! { state: ModuleState }
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -283,7 +269,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         if s.phase == PHASE_LOAD {
             // Load the store file before serving requests. On FS
-            // E_AGAIN this holds (requests backpressure) and retries.
+            // answer::RETRY this holds (requests backpressure) and retries.
             return step_load(s, sys);
         }
 
@@ -820,7 +806,7 @@ unsafe fn reply_value(
 // ── Persistence ─────────────────────────────────────────────
 
 /// One-time boot load of `secrets/store.bin`, resumable across steps:
-/// the FD and the bytes read so far persist, so E_AGAIN (on OPEN or
+/// the FD and the bytes read so far persist, so answer::RETRY (on OPEN or
 /// mid-read) holds the module in PHASE_LOAD (requests backpressure) and
 /// the next step continues where this one stopped. A missing file starts
 /// empty; a read that fails part-way degrades to memory-only rather
@@ -1016,7 +1002,7 @@ unsafe fn persist_end(s: &mut ModuleState, sys: &SyscallTable, retry: bool) {
 
 /// Advance the store-file rewrite: OPEN_CREATE → SEEK(0) → WRITE (by
 /// short counts) → FSYNC (re-asked until it decides) → CLOSE. Each stage
-/// that answers E_AGAIN/E_INPROGRESS is asked again on a later step,
+/// that answers `RETRY`/`IN_PROGRESS` is asked again on a later step,
 /// resuming where it stopped. The image is snapshotted once per rewrite,
 /// so records changed meanwhile only mark the next one owed (`dirty`).
 /// The file is durable only on FSYNC's 0, never on CLOSE. On a hard open

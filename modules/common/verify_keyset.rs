@@ -20,11 +20,6 @@
 //! ordering to drift, which is why this is a fragment rather than a
 //! pattern.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 // `auth_wire` comes from the host module rather than being mounted here:
 // a PIC module `#[path]`-mounts each fragment once, and a fragment that
 // mounted its own copy would load the same file twice in the same crate.
@@ -336,7 +331,7 @@ fn fill(slot: &mut Key, rec: &auth_wire::KeyRecord<'_>) -> bool {
     slot.pubkey[..rec.key_ref.len()].copy_from_slice(rec.key_ref);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "all three lengths bounded immediately above"
+        reason = "all three lengths bounded immediately above (`slot.issuer_len`)"
     )]
     {
         slot.issuer_len = rec.issuer.len() as u8;

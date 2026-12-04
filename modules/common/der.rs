@@ -17,11 +17,6 @@
 //! its relying party requires a P-256 trust root, so an Ed25519-only
 //! authority could not serve that carrier at all.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// ASN.1 tags this writer emits.
 const TAG_BOOLEAN: u8 = 0x01;
 const TAG_INTEGER: u8 = 0x02;
@@ -42,6 +37,9 @@ const TAG_CONTEXT_3: u8 = 0xA3;
 const TAG_URI: u8 = 0x86;
 /// `GeneralName` dNSName: context-specific primitive [2], an IA5String.
 const TAG_DNS: u8 = 0x82;
+/// `iPAddress` inside a SAN GeneralName (`[7] IMPLICIT OCTET STRING`): the
+/// address's own bytes, four for IPv4.
+const TAG_IP: u8 = 0x87;
 
 /// `id-Ed25519` (1.3.101.112), used as both the signature and the key
 /// algorithm. RFC 8410 says an Ed25519 `AlgorithmIdentifier` carries no
@@ -247,21 +245,21 @@ impl<'a> Writer<'a> {
         if len < 0x80 {
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "guarded by the bound above"
+                reason = "the short form: len is below 0x80"
             )]
             return self.put(&[len as u8]);
         }
         if len <= 0xFF {
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "guarded by the bound above"
+                reason = "the one-byte long form: len is at most 0xFF"
             )]
             return self.put(&[0x81, len as u8]);
         }
         if len <= 0xFFFF {
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "guarded by the bound above"
+                reason = "guarded by the bound above (`len as u8`)"
             )]
             return self.put(&[0x82, (len >> 8) as u8, len as u8]);
         }
@@ -462,12 +460,16 @@ impl<'a> Writer<'a> {
     /// identity only in the `CN` is how a certificate ends up authorizing
     /// nothing.
     /// `dns_names` is a comma-separated list of dNSName entries added to the
-    /// subjectAltName beside the URI; empty adds none. `ids` names the
-    /// certified key and the key that signs it.
+    /// subjectAltName beside the URI; empty adds none. `ipv4` are iPAddress
+    /// entries added after them, for a server reached by address (a TLS
+    /// client that dials an address literal checks it against these, never
+    /// against a dNSName); empty adds none. `ids` names the certified key and
+    /// the key that signs it.
     pub fn leaf_extensions(
         &mut self,
         san_uri: &[u8],
         dns_names: &[u8],
+        ipv4: &[[u8; 4]],
         ids: &KeyIds,
     ) -> Result<(), DerError> {
         self.constructed(TAG_CONTEXT_3, |explicit| {
@@ -517,7 +519,7 @@ impl<'a> Writer<'a> {
                         let mut w = Writer::new(&mut value);
                         w.constructed(TAG_SEQUENCE, |eku| {
                             eku.oid(OID_CLIENT_AUTH)?;
-                            if !dns_names.is_empty() || !san_uri.is_empty() {
+                            if !dns_names.is_empty() || !san_uri.is_empty() || !ipv4.is_empty() {
                                 eku.oid(OID_SERVER_AUTH)?;
                             }
                             Ok(())
@@ -527,10 +529,11 @@ impl<'a> Writer<'a> {
                     ext.primitive(TAG_OCTET_STRING, &value[..len])
                 })?;
 
-                if san_uri.is_empty() && dns_names.is_empty() {
+                if san_uri.is_empty() && dns_names.is_empty() && ipv4.is_empty() {
                     return Ok(());
                 }
-                // subjectAltName: the URI, then any dNSNames. Critical, because
+                // subjectAltName: the URI, then any dNSNames, then any
+                // iPAddresses. Critical, because
                 // the subject is empty — RFC 5280 requires it then, and a
                 // verifier that enforces that would otherwise refuse the
                 // certificate.
@@ -548,6 +551,9 @@ impl<'a> Writer<'a> {
                                 if !name.is_empty() {
                                     names.primitive(TAG_DNS, name)?;
                                 }
+                            }
+                            for ip in ipv4 {
+                                names.primitive(TAG_IP, ip)?;
                             }
                             Ok(())
                         })?;
@@ -631,7 +637,7 @@ impl<'a> Writer<'a> {
     #[expect(
         clippy::too_many_arguments,
         reason = "the fields are X.509's, not ours; a struct would carry the \
-                  same ten and cost a copy on a no-allocator target"
+                  same eleven and cost a copy on a no-allocator target"
     )]
     pub fn tbs_certificate(
         &mut self,
@@ -644,6 +650,7 @@ impl<'a> Writer<'a> {
         not_after: u64,
         san_uri: &[u8],
         dns_names: &[u8],
+        ipv4: &[[u8; 4]],
         ids: &KeyIds,
     ) -> Result<(), DerError> {
         self.constructed(TAG_SEQUENCE, |tbs| {
@@ -664,7 +671,7 @@ impl<'a> Writer<'a> {
                 SubjectKey::Ed25519(key) => tbs.ed25519_spki(key)?,
                 SubjectKey::P256(point) => tbs.p256_spki(point)?,
             }
-            tbs.leaf_extensions(san_uri, dns_names, ids)
+            tbs.leaf_extensions(san_uri, dns_names, ipv4, ids)
         })
     }
 }

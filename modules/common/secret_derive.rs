@@ -13,11 +13,6 @@
 //! Pure `no_std`; the HMAC is injected so the host tests and the module run
 //! the same derivation.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// The derivation's domain, ahead of every context.
 pub const DOMAIN: &[u8] = b"kagi/secret-derive.v1";
 /// The longest context a derivation takes.

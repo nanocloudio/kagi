@@ -33,11 +33,6 @@
 //! precondition is synthesised, and it is synthesised in exactly one place in
 //! the store module so there is one site to change.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::auth_wire::{PayloadReader, PayloadWriter, WireError};
 
 // ── Message types ───────────────────────────────────────────────────────
@@ -509,33 +504,29 @@ pub const fn replay_claim_result(status: u8) -> ReplayClaim {
 
 // ── What a decided object write answers ─────────────────────────────────
 
-/// `EAGAIN` from a compare-and-swap: the key moved.
-pub const EAGAIN: i32 = -11;
-/// `ENXIO`: the key is absent.
-pub const ENXIO: i32 = -6;
-/// `EEXIST`: a create-only write found the key present.
-pub const EEXIST: i32 = -17;
-/// `ERETAINED`: the object's retention or legal hold refuses the change.
-pub const ERETAINED: i32 = -200;
+// `RETRY` from a compare-and-swap: the key moved. `NOT_FOUND`: the key is
+// absent. `EXISTS`: a create-only write found the key present. `RETAINED`: the
+// object's retention or legal hold refuses the change.
+use crate::abi::registry::answer::{EXISTS, NOT_FOUND, RETAINED, RETRY};
 
 /// The status a write the `storage.object` provider decided is answered
 /// with, or `None` when it committed and the durability it achieved decides
 /// (a `PUT` checks its fence; a `DELETE` has no commit to have achieved one).
 ///
-/// - `EEXIST` and `EAGAIN` mean the caller did not win: `ST_CONFLICT`. Only
+/// - `EXISTS` and `RETRY` mean the caller did not win: `ST_CONFLICT`. Only
 ///   the second is worth retrying after a re-read.
-/// - `ERETAINED` means the store refused on purpose: `ST_RETAINED`.
-/// - `ENXIO` on a `DELETE` is an absence, not a fault: `ST_NOT_FOUND`.
-/// - Any other errno says only that nothing was recorded: `ST_UNAVAILABLE`.
+/// - `RETAINED` means the store refused on purpose: `ST_RETAINED`.
+/// - `NOT_FOUND` on a `DELETE` is an absence, not a fault: `ST_NOT_FOUND`.
+/// - Any other answer says only that nothing was recorded: `ST_UNAVAILABLE`.
 #[must_use]
 pub const fn decided_write(rc: i32, is_delete: bool) -> Option<u8> {
-    if rc == EEXIST || rc == EAGAIN {
+    if rc == EXISTS || rc == RETRY {
         return Some(crate::auth_wire::ST_CONFLICT);
     }
-    if rc == ERETAINED {
+    if rc == RETAINED {
         return Some(crate::auth_wire::ST_RETAINED);
     }
-    if is_delete && rc == ENXIO {
+    if is_delete && rc == NOT_FOUND {
         return Some(crate::auth_wire::ST_NOT_FOUND);
     }
     if rc < 0 {

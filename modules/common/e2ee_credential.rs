@@ -19,11 +19,6 @@
 //! it does not stop a compromised issuer introducing a device that was never
 //! enrolled.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::auth_wire::suite;
 use crate::b64;
 use crate::jose;

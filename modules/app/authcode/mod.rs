@@ -35,12 +35,6 @@
 //! `mint_in`, this module is the REQUESTER.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -57,27 +51,27 @@ use fluxor_sdk::crypto::ml_dsa::*;
 include!("../../common/sdk_bridge.rs");
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/device_auth.rs"]
-mod device_auth;
+pub mod device_auth;
 #[path = "../../common/dpop.rs"]
-mod dpop;
+pub mod dpop;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 #[path = "../../common/verify_keyset.rs"]
-mod verify_keyset;
+pub mod verify_keyset;
 
 use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
@@ -93,7 +87,6 @@ const MAX_META: usize = 1024;
 /// compact JWSs and the client's parameters.
 const MAX_REQUEST: usize = 4096 + auth_wire::ENVELOPE;
 
-const STEP_DID_WORK: i32 = 2;
 const MAX_IN_FLIGHT: usize = 8;
 const MAX_FIELD: usize = 256;
 const CODE_ID_BYTES: usize = 16; // 16 random bytes → 22 base64url chars
@@ -280,14 +273,14 @@ fluxor_rt::define_params! {
         let n = if len > MAX_FIELD { MAX_FIELD } else { len };
         let mut i = 0usize;
         while i < n { s.iss[i] = *d.add(i); i += 1; }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD")]
+        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD (`s.iss_len`)")]
         { s.iss_len = n as u16; }
     };
     2, aud, str, 0 => |s, d, len| {
         let n = if len > MAX_FIELD { MAX_FIELD } else { len };
         let mut i = 0usize;
         while i < n { s.aud[i] = *d.add(i); i += 1; }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD")]
+        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD (`s.aud_len`)")]
         { s.aud_len = n as u16; }
     };
     3, ttl_seconds, u32, 0 => |s, d, len| {
@@ -310,17 +303,13 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// The module ABI's constructor. The runtime owns every pointer here and
 /// their validity is the contract; the signature is fixed by that contract
 /// rather than chosen, so the fn cannot be marked `unsafe`.
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`module_new`)"
 )]
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
@@ -766,7 +755,7 @@ unsafe fn handle_authorize(
     };
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "base64url of 32 bytes is 43"
+        reason = "base64url of 32 bytes is 43 (`e.replay_key_len`)"
     )]
     {
         e.replay_key_len = key_len as u8;

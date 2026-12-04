@@ -16,12 +16,6 @@
 //! and the clock it trusts, and the verdict is the whole of its output.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -35,17 +29,17 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/control_act.rs"]
-mod control_act;
+pub mod control_act;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 #[path = "../../common/verify_keyset.rs"]
-mod verify_keyset;
+pub mod verify_keyset;
 
 use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
@@ -88,10 +82,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

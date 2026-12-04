@@ -20,11 +20,6 @@
 //!   generation is refused from then on (`Invalidated`), without the ledger
 //!   enumerating them.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::auth_wire;
 use crate::state_wire;
 use crate::transfer_grant::{self as tg, op, Grant, Policy, Refusal};

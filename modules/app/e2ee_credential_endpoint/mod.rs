@@ -26,12 +26,6 @@
 //! compromised issuer introducing a device that was never enrolled.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -45,32 +39,30 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/e2ee_credential.rs"]
-mod credential;
+pub mod credential;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 use abi::contracts::key_vault;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 
 use credential::Ciphersuite;
-
-const STEP_DID_WORK: i32 = 2;
 
 /// The exchange contract's method byte for `POST`.
 const METHOD_POST: u8 = http::method::POST;
@@ -149,7 +141,7 @@ struct ModuleState {
     /// The signing key, held in the vault under the label the keyset record
     /// names. This module never holds a private key.
     key: issuer_key::IssuerKey,
-    /// A key record whose key the vault could not open yet (`E_AGAIN`),
+    /// A key record whose key the vault could not open yet (`answer::RETRY`),
     /// handled again each step before any newer one.
     key_pending: issuer_key::PendingRecord,
     kid: [u8; 32],
@@ -196,7 +188,10 @@ fluxor_rt::define_params! {
             s.iss[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`s.iss_len`)"
+        )]
         {
             s.iss_len = n as u16;
         }
@@ -236,14 +231,10 @@ impl Refusal {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`e2ee_credential_endpoint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -401,7 +392,7 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
 }
 
 /// Act on one key ADD record. True when the vault could not open its key
-/// yet (`E_AGAIN`), so the record is to be handled again on a later step.
+/// yet (`answer::RETRY`), so the record is to be handled again on a later step.
 ///
 /// # Safety
 ///
@@ -433,7 +424,7 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
     s.key.close(sys);
     match s.key.open_status(sys, rec.suite, label) {
         0 => {}
-        E_AGAIN => return true,
+        answer::RETRY => return true,
         _ => return false,
     }
     s.kid = [0; 32];

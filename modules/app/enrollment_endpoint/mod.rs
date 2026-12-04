@@ -28,12 +28,6 @@
 //! certificate records what it was told rather than what it checked.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -52,19 +46,19 @@ use fluxor_sdk::crypto::ml_dsa::*;
 include!("../../common/sdk_bridge.rs");
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/device_auth.rs"]
-mod device_auth;
+pub mod device_auth;
 
 /// The request collector sizes its header block from what a device presents,
 /// and it restates that size rather than importing this module. This is what
@@ -75,37 +69,35 @@ const _: () = assert!(
     "a presented credential must fit the request collector's header block"
 );
 #[path = "../../common/dpop.rs"]
-mod dpop;
+pub mod dpop;
 #[path = "../../common/ids.rs"]
-mod ids;
+pub mod ids;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 use abi::contracts::key_vault;
 #[path = "../../common/pkce.rs"]
-mod pkce;
+pub mod pkce;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/totp.rs"]
-mod totp;
+pub mod totp;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 #[path = "../../common/verify_keyset.rs"]
-mod verify_keyset;
+pub mod verify_keyset;
 
 // wave's SMTP result layout, mounted from the materialised `wave-common`
 // tree: the body of the `smtp` provider's answer. A second copy of a layout
 // is how two repos come to disagree about one neither can check for the
 // other.
 #[path = "../../../target/fluxor/wave-common/smtp_wire.rs"]
-mod smtp_wire;
-
-const STEP_DID_WORK: i32 = 2;
+pub mod smtp_wire;
 
 /// The exchange contract's method byte for `POST`.
 const METHOD_POST: u8 = http::method::POST;
@@ -179,7 +171,7 @@ struct ModuleState {
     /// The challenge signing key, held in the vault under the label the
     /// keyset record names. This module never holds a private key.
     key: issuer_key::IssuerKey,
-    /// A key record whose key the vault could not open yet (`E_AGAIN`),
+    /// A key record whose key the vault could not open yet (`answer::RETRY`),
     /// handled again each step before any newer one.
     key_pending: issuer_key::PendingRecord,
     /// The HMAC key that binds an enrolment code to its transaction.
@@ -350,17 +342,6 @@ struct Pending {
     totp_code_len: u8,
     /// True while confirming an authenticator, false while registering one.
     totp_confirming: bool,
-    /// Proof replay, so one DPoP proof admits one authenticator operation.
-    ///
-    /// Time-bounded and fail-closed: an entry is remembered until the proof
-    /// it came from would be refused as stale anyway, and a full window
-    /// refuses rather than evicting — an eviction under load is an admission
-    /// under load.
-    /// The etag the transaction was read at, so the consume can compare and
-    /// swap against exactly the revision the code was checked on.
-    etag: [u8; state_wire::MAX_ETAG],
-    etag_len: u8,
-    attempts: u32,
 }
 
 /// Writing the transaction `/start` created.
@@ -406,9 +387,6 @@ impl Pending {
             nonce: [0u8; MAX_NONCE],
             nonce_len: 0,
             code: [0u8; CODE_DIGITS],
-            etag: [0u8; state_wire::MAX_ETAG],
-            etag_len: 0,
-            attempts: 0,
         }
     }
 }
@@ -745,7 +723,10 @@ fluxor_rt::define_params! {
             s.iss[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`enrollment_endpoint::s.iss_len`)"
+        )]
         {
             s.iss_len = n as u16;
         }
@@ -758,7 +739,10 @@ fluxor_rt::define_params! {
             s.mail_from[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`s.mail_from_len`)"
+        )]
         {
             s.mail_from_len = n as u16;
         }
@@ -924,14 +908,10 @@ fluxor_rt::name_table!(
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`enrollment_endpoint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -1142,7 +1122,7 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
 }
 
 /// Act on one key ADD record. True when the vault could not open its key
-/// yet (`E_AGAIN`), so the record is to be handled again on a later step.
+/// yet (`answer::RETRY`), so the record is to be handled again on a later step.
 ///
 /// # Safety
 ///
@@ -1187,7 +1167,7 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
     s.key.close(sys);
     match s.key.open_status(sys, rec.suite, label) {
         0 => {}
-        E_AGAIN => return true,
+        answer::RETRY => return true,
         _ => return false,
     }
     if !derive_code_key(s, sys) {
@@ -1420,7 +1400,6 @@ unsafe fn authenticate_device(
     let device_id_len = id.len().min(MAX_FIELD);
     device_id[..device_id_len].copy_from_slice(&id[..device_id_len]);
     Ok(Authenticated {
-        thumbprint: admitted.thumbprint,
         device_id,
         device_id_len,
     })
@@ -1438,8 +1417,6 @@ struct Presented<'a> {
 
 /// What authenticating a presentation established.
 struct Authenticated {
-    /// The device key's JWK thumbprint, base64url.
-    thumbprint: [u8; 43],
     device_id: [u8; MAX_FIELD],
     device_id_len: usize,
 }
@@ -1533,7 +1510,7 @@ unsafe fn start(s: &mut ModuleState, sys: &SyscallTable, body: &[u8]) -> Result<
         // Only a negative result is a failure. The SDK's two descriptions of
         // `RANDOM_FILL` disagree — `kernel_abi.rs` says it returns the byte
         // count and `runtime/net.rs`'s own wrapper says it returns zero — so
-        // this accepts either and refuses only the errno both agree on. A
+        // this accepts either and refuses only the answer both agree on. A
         // predictable nonce is worse than no answer.
         if (sys.provider_call)(
             -1,
@@ -1557,7 +1534,10 @@ unsafe fn start(s: &mut ModuleState, sys: &SyscallTable, body: &[u8]) -> Result<
     s.start_adopted = adopt_len > 0;
     s.start_nonce = [0u8; MAX_NONCE];
     s.start_nonce[..nonce_len].copy_from_slice(&nonce[..nonce_len]);
-    #[expect(clippy::cast_possible_truncation, reason = "bounded by MAX_NONCE")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by MAX_NONCE (`s.start_nonce_len`)"
+    )]
     {
         s.start_nonce_len = nonce_len as u8;
     }
@@ -1915,7 +1895,10 @@ unsafe fn begin_start(
     entry.code = s.start_code;
     let len = token.len().min(MAX_TOKEN);
     entry.cert[..len].copy_from_slice(&token[..len]);
-    #[expect(clippy::cast_possible_truncation, reason = "bounded by MAX_TOKEN")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by MAX_TOKEN (`entry.cert_len in begin_start`)"
+    )]
     {
         entry.cert_len = len as u16;
     }
@@ -2038,7 +2021,10 @@ unsafe fn mint_authorisation(s: &mut ModuleState, sys: &SyscallTable, corr: u32,
     entry.caller_corr = corr;
     entry.auth_exp = exp;
     entry.nonce[..nonce_len].copy_from_slice(&nonce[..nonce_len]);
-    #[expect(clippy::cast_possible_truncation, reason = "bounded by MAX_NONCE")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by MAX_NONCE (`entry.nonce_len`)"
+    )]
     {
         entry.nonce_len = nonce_len as u8;
     }
@@ -2140,7 +2126,10 @@ unsafe fn begin_lookup(
     entry.claims_len = s.redeem_claims_len;
     let len = certificate.len().min(MAX_TOKEN);
     entry.cert[..len].copy_from_slice(&certificate[..len]);
-    #[expect(clippy::cast_possible_truncation, reason = "bounded by MAX_TOKEN")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by MAX_TOKEN (`entry.cert_len`)"
+    )]
     {
         entry.cert_len = len as u16;
     }
@@ -3056,22 +3045,6 @@ unsafe fn commit_done(s: &mut ModuleState, sys: &SyscallTable, entry: &Pending, 
 
 /// The body a refusal caused by an unreachable ledger carries.
 const UNAVAILABLE_BODY: &[u8] = br#"{"error":"temporarily_unavailable","detail":"durability"}"#;
-
-fn put_u32_le(out: &mut [u8], at: &mut usize, value: u32) -> Result<(), Refusal> {
-    put(out, at, &value.to_le_bytes())
-}
-
-fn put_field8(out: &mut [u8], at: &mut usize, value: &[u8]) -> Result<(), Refusal> {
-    let len = u8::try_from(value.len()).map_err(|_| Refusal::Malformed)?;
-    put(out, at, &[len])?;
-    put(out, at, value)
-}
-
-fn put_field16(out: &mut [u8], at: &mut usize, value: &[u8]) -> Result<(), Refusal> {
-    let len = u16::try_from(value.len()).map_err(|_| Refusal::Malformed)?;
-    put(out, at, &len.to_le_bytes())?;
-    put(out, at, value)
-}
 
 /// Verify a possession proof under the device's own key.
 ///

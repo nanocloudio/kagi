@@ -32,12 +32,6 @@
 //! nobody.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -51,33 +45,33 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/exchange_peer.rs"]
-mod exchange_peer;
+pub mod exchange_peer;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/key_custody.rs"]
-mod key_custody;
+pub mod key_custody;
 use abi::contracts::key_vault;
 #[path = "../../common/service_dns.rs"]
-mod service_dns;
+pub mod service_dns;
 #[path = "../../common/spiffe.rs"]
-mod spiffe;
+pub mod spiffe;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 #[path = "../../common/x509_leaf.rs"]
-mod x509_leaf;
+pub mod x509_leaf;
 
 /// The carrier verifier, with the JOSE fragments it reads in scope.
-mod cert_bound_identity {
+pub mod cert_bound_identity {
     use crate::{b64, jose};
     include!("../../common/cert_bound_identity.rs");
 }
@@ -86,7 +80,6 @@ use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
 use service_dns as sd;
 
-const STEP_DID_WORK: i32 = 2;
 const MAX_REQS_PER_STEP: usize = 2;
 const MAX_EXCHANGES: usize = 4;
 const MAX_TARGET: usize = 256;
@@ -184,7 +177,10 @@ unsafe fn take_field(field: &mut [u8], d: *const u8, len: usize) -> u8 {
         field[i] = *d.add(i);
         i += 1;
     }
-    #[expect(clippy::cast_possible_truncation, reason = "clamped to u8::MAX above")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to u8::MAX above (`service_dns_sign::n as u8`)"
+    )]
     {
         n as u8
     }
@@ -262,14 +258,10 @@ fn parse_publisher(raw: &[u8]) -> Option<sd::Publisher> {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`service_dns_sign::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -474,7 +466,7 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
 }
 
 /// Act on one key ADD record. True when the vault could not open its key
-/// yet (`E_AGAIN`).
+/// yet (`answer::RETRY`).
 ///
 /// # Safety
 ///
@@ -497,7 +489,7 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
     s.key.close(sys);
     match s.key.open_status(sys, rec.suite, rec.key_ref) {
         0 => s.announce = 1,
-        E_AGAIN => return true,
+        answer::RETRY => return true,
         _ => {}
     }
     false
@@ -538,7 +530,7 @@ unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) {
         s.anchor = anchor;
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "at most 67 bytes, the buffer's length"
+            reason = "at most 67 bytes, the buffer's length (`service_dns_sign::s.anchor_len`)"
         )]
         {
             s.anchor_len = n as u8;
@@ -662,7 +654,7 @@ fn replayed(seen: &mut [Seen; REPLAY_SLOTS], id: &[u8], expires_at: u64, now_sec
         }
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "bounded by REPLAY_ID_MAX above"
+            reason = "bounded by REPLAY_ID_MAX above (`service_dns_sign::slot.len`)"
         )]
         {
             slot.len = id.len() as u8;

@@ -12,11 +12,6 @@
 //! - The signature segment is `b64url(raw_sig)`; ES256 signatures must be
 //!   the raw 64-byte `r||s` form (the SDK's `p256::ecdsa_sign` output).
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::b64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

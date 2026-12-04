@@ -232,7 +232,7 @@ a restart never reuses a nonce under the same key.
 
 Persistence is a single file `secrets/store.bin` through the fs contract:
 `["KSF1"][body_len u32]` then concatenated records, full-file rewrite and
-fsync on PUT and ROTATE. `E_AGAIN` from a provider still initialising holds
+fsync on PUT and ROTATE. `answer::RETRY` from a provider still initialising holds
 and retries; a hard error degrades to memory-only with one log line.
 
 The format is the portable part: a store sealed by a Pi module opens

@@ -54,12 +54,6 @@
 //! optional: the one SAN a taken leaf must name).
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -71,22 +65,21 @@ use fluxor_rt::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/carrier_mint.rs"]
-mod carrier_mint;
+pub mod carrier_mint;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 use abi::contracts::key_vault;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/x509_leaf.rs"]
-mod x509_leaf;
+pub mod x509_leaf;
 
 use carrier_mint as cm;
 
-const STEP_DID_WORK: i32 = 2;
 /// Between certificate requests, and between vault retries after a refusal.
 const REQ_PERIOD_MS: u64 = 1000;
 /// Between vault retries while its store is not yet readable.
@@ -172,7 +165,10 @@ unsafe fn take_str(field: &mut [u8], d: *const u8, len: usize, out_len: &mut u8)
         return true;
     }
     field[..t.len()].copy_from_slice(t);
-    #[expect(clippy::cast_possible_truncation, reason = "bounded by u8::MAX above")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by u8::MAX above (`out_len`)"
+    )]
     {
         *out_len = t.len() as u8;
     }
@@ -197,10 +193,6 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// Refuse construction with `line`.
 ///
 /// # Safety
@@ -214,7 +206,7 @@ unsafe fn refuse(sys: &SyscallTable, line: &[u8]) -> i32 {
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`carrier_mint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -351,7 +343,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 unsafe fn open(s: &mut ModuleState, sys: &SyscallTable, now: u64) -> bool {
     let label = &s.label[..usize::from(s.label_len)];
     let rc = s.key.open_status(sys, auth_wire::suite::ES256, label);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         // The vault's store is not readable yet. Nothing is generated in
         // the meantime: a key generated now would be replaced by the
         // persisted one, and every certificate for it lost.

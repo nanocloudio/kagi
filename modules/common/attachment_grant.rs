@@ -70,11 +70,6 @@
 //! for an auditor, and a grant whose consumer is not in them does not
 //! parse as a grant this profile issues.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::storage_key::{hex_into, Reader, Writer};
 
 pub type Sha256Fn = fn(&[u8], &mut [u8; 32]);

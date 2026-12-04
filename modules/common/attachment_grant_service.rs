@@ -11,11 +11,6 @@
 //!   revocation stops new grants under every earlier publication at once.
 //! - **Revoke** advances it by compare-and-swap.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::attachment_grant::{self as ag, op, Actor, Attachment, Refusal};
 use crate::auth_wire;
 use crate::state_wire;

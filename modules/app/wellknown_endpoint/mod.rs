@@ -44,12 +44,6 @@
 //! reason to give up, and answering 404 would send it to the wrong one.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -60,26 +54,23 @@ use fluxor_rt::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 
 use auth_wire::PayloadReader;
-
-/// `module_step` return code for "did work, step me again".
-const STEP_DID_WORK: i32 = 2;
 
 /// The exchange contract's method bytes for `GET` and `HEAD`.
 const METHOD_GET: u8 = http::method::GET;
@@ -134,8 +125,6 @@ struct Revoking {
     swapping: bool,
     id: [u8; MAX_ID],
     id_len: u8,
-    etag: [u8; state_wire::MAX_ETAG],
-    etag_len: u8,
 }
 
 impl Revoking {
@@ -146,8 +135,6 @@ impl Revoking {
             swapping: false,
             id: [0u8; MAX_ID],
             id_len: 0,
-            etag: [0u8; state_wire::MAX_ETAG],
-            etag_len: 0,
         }
     }
 }
@@ -190,7 +177,6 @@ const HASH_FUNCTIONS: u32 = 3;
 /// rather than a bigger constant.
 const CAPACITY: u32 = 1_000;
 
-const MAX_REVOCATIONS_PER_STEP: usize = 16;
 /// Longest device identifier accepted.
 const MAX_ID: usize = 128;
 /// Longest issuer a key record names (`KeyRecord` carries it as an f8).
@@ -369,14 +355,10 @@ struct ModuleState {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`wellknown_endpoint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -674,7 +656,7 @@ fn fill_published(slot: &mut PublishedKey, rec: &auth_wire::KeyRecord<'_>) -> bo
     slot.pubkey[..rec.key_ref.len()].copy_from_slice(rec.key_ref);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "all three lengths bounded immediately above"
+        reason = "all three lengths bounded immediately above (`wellknown_endpoint::slot.issuer_len`)"
     )]
     {
         slot.issuer_len = rec.issuer.len() as u8;

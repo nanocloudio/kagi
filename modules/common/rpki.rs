@@ -38,11 +38,6 @@
 //! (PKCS#1 v1.5 over SHA-256) are injected ([`Crypto`]); a module wires the
 //! Fluxor SDK's `rsa.rs`, a host suite whatever it trusts.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the module and the host suite; each uses a subset of the surface"
-)]
-
 /// The crypto a check runs on: a module wires the Fluxor SDK's (its RSA
 /// job its own state), a host suite whatever it trusts. Generic, not a
 /// trait object, so a PIC module carries no vtable.

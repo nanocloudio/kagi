@@ -22,11 +22,6 @@
 //! exactly; how the codes are rendered for a person to read is not, and stays
 //! on the host.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::ids::HkdfSha256Fn;
 use crate::totp::{base32_encode, base32_encoded_len};
 

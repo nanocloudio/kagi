@@ -31,19 +31,14 @@
 //! the only component that does, so announcing it becomes the signing
 //! module's job — and it needs somewhere to hold it until it can.
 
-#![allow(
-    dead_code,
-    reason = "one fragment serves four modules; each uses the part it needs"
-)]
-
 /// Longest public key an implemented suite exports: an uncompressed P-256
 /// point. Ed25519's is 32, so one bound covers both.
 pub const MAX_ISSUER_PUBKEY: usize = auth_wire::suite::MAX_IMPLEMENTED_PUBLIC_KEY_LEN;
 
 use crate::abi::SyscallTable;
+use crate::answer;
 use crate::auth_wire;
 use crate::key_vault;
-use crate::E_INVAL;
 
 /// Scratch an [`IssuerKey::sign`] call needs BEYOND the signing input: the
 /// vault signs in place, so the scratch holds the input and then the
@@ -174,25 +169,25 @@ impl IssuerKey {
     }
 
     /// As [`open`](Self::open), with the vault's answer: 0 when the key is
-    /// open; `E_AGAIN` when the vault cannot answer yet — its persistent
+    /// open; `answer::RETRY` when the vault cannot answer yet — its persistent
     /// store is not ready, and a key that may already exist there must not
     /// be generated afresh — so the same open is to be asked again; any
-    /// other negative errno when it is refused. A caller that opens on a
+    /// other negative answer when it is refused. A caller that opens on a
     /// record it reads once must keep what it needs to ask again on
-    /// `E_AGAIN`, or the key never opens.
+    /// `answer::RETRY`, or the key never opens.
     ///
     /// # Safety
     ///
     /// As `open`.
     pub unsafe fn open_status(&mut self, sys: &SyscallTable, suite: u16, label: &[u8]) -> i32 {
         if label.is_empty() || label.len() > auth_wire::MAX_KEY_LABEL {
-            return E_INVAL;
+            return answer::INVALID;
         }
         const USAGE: u32 =
             key_vault::usage::SIGN | key_vault::usage::EXPORT_PUBLIC | key_vault::usage::PERSIST;
         let vault = vault_suite(suite);
         if vault == key_vault::suite::NONE {
-            return E_INVAL;
+            return answer::INVALID;
         }
         let mut arg = [0u8; key_vault::open::MAX_ARG];
         let Some(arg_len) = key_vault::open::encode(
@@ -204,7 +199,7 @@ impl IssuerKey {
                 label,
             },
         ) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         let mut pub_out = [0u8; MAX_ISSUER_PUBKEY];
         let handle = (sys.provider_call)(
@@ -232,7 +227,7 @@ impl IssuerKey {
                 core::ptr::null_mut(),
                 0,
             );
-            return E_INVAL;
+            return answer::INVALID;
         }
         self.handle = handle;
         self.suite = suite;
@@ -241,7 +236,7 @@ impl IssuerKey {
         self.label[..label.len()].copy_from_slice(label);
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "both lengths bounded immediately above"
+            reason = "both lengths bounded immediately above (`self.pub_len`)"
         )]
         {
             self.pub_len = pub_len as u16;
@@ -306,12 +301,12 @@ impl IssuerKey {
         let mut arg = key_vault::sign::encode(mode, input.len() as u32);
         // SIGN works in place: the input at the head of `scratch`, the
         // signature written over it from byte 0. A suite the vault signs as
-        // a resumable job answers EAGAIN on the call that starts it and on
+        // a resumable job answers RETRY on the call that starts it and on
         // each identical call that advances it, until the one that writes
         // the signature.
-        let mut rc = crate::abi::errno::EAGAIN;
+        let mut rc = crate::abi::answer::RETRY;
         let mut calls = 0usize;
-        while rc == crate::abi::errno::EAGAIN && calls < SIGN_CALLS_MAX {
+        while rc == crate::abi::answer::RETRY && calls < SIGN_CALLS_MAX {
             scratch[..input.len()].copy_from_slice(input);
             rc = (sys.provider_call)(
                 self.handle,
@@ -360,7 +355,7 @@ impl IssuerKey {
 pub const KEY_RECORD_MAX: usize = 256;
 
 /// One key record held for another try. An endpoint opens its key while
-/// handling a record it reads once; when the vault answers `E_AGAIN` (its
+/// handling a record it reads once; when the vault answers `answer::RETRY` (its
 /// persistent store is not ready yet) the record is kept here and handled
 /// again on a later step, rather than consumed with the key never opened.
 /// Later records wait behind it, so they are handled in the order sent.

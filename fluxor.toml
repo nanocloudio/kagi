@@ -10,7 +10,7 @@ version = "0.0.1"
 # Cross-project dependencies. Resolves to fluxor's published source
 # crates and fmod palette via the local registry. PIC modules in
 # `modules/app/*/mod.rs` link the SDK crates `fluxor sync` stages under
-# `target/fluxor/` (`fluxor-abi`, `fluxor-rt`, `fluxor-sdk`).
+# `target/fluxor/` (`fluxor-abi`, `fluxor-contracts`, `fluxor-rt`, `fluxor-sdk`).
 [dependencies]
 fluxor = "0.0.1"
 # wave publishes the protocol-module palette. `configs/e2e-*.yaml` have
@@ -45,29 +45,81 @@ forbid_inline_tests = ["modules"]
 mode = "strict"
 max_inline_lines = 80
 
-# Crate-root `#![allow(...)]` is otherwise refused, because it suppresses a
-# lint for everything in the file including code written later. These two
-# prefixes are the case where there is no item to move the attribute onto,
-# because the code the lint fires about is not in the file.
-#
-# Every module here is a MOUNT POINT. A PIC module `include!`s the whole
-# fluxor SDK and a `#[path]` fragment is compiled into several modules at
-# once; each compilation therefore sees a surface larger than it uses, and
-# the unused half is a different half every time. `#[expect]` cannot express
-# that — it is an error wherever the lint does not fire, which for a shared
-# fragment is most of its consumers.
-#
-# This is scoped as tightly as a path prefix can be. Nothing under it is a
-# suppression whose cause is local: the ABI entry points that dereference
-# runtime-owned pointers carry `#[expect(clippy::not_unsafe_ptr_arg_deref)]`
-# on the function itself.
+# A crate-root (or module-level) `#![allow(...)]` is refused except for the
+# exact (file, lint) pairs below; a pair no file carries fails as stale.
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/"
-reason = """PIC modules mount the common fragments whole by #[path], so each compile sees every fragment and uses a subset."""
+files = [
+    "tests/harness/tests/attachment_grant.rs",
+    "tests/harness/tests/authcode_e2e.rs",
+    "tests/harness/tests/carrier_mint.rs",
+    "tests/harness/tests/carrier_mint_e2e.rs",
+    "tests/harness/tests/carrier_sessions_e2e.rs",
+    "tests/harness/tests/cert_bound_identity.rs",
+    "tests/harness/tests/certificate_e2e.rs",
+    "tests/harness/tests/conformance.rs",
+    "tests/harness/tests/control_act.rs",
+    "tests/harness/tests/control_act_e2e.rs",
+    "tests/harness/tests/control_plane_e2e.rs",
+    "tests/harness/tests/control_tls_isolation.rs",
+    "tests/harness/tests/custody_authority.rs",
+    "tests/harness/tests/custody_authority_e2e.rs",
+    "tests/harness/tests/custody_e2e.rs",
+    "tests/harness/tests/e2ee_credential_e2e.rs",
+    "tests/harness/tests/e2ee_state_e2e.rs",
+    "tests/harness/tests/enrollment_e2e.rs",
+    "tests/harness/tests/gate_e2e.rs",
+    "tests/harness/tests/gate_ledger_e2e.rs",
+    "tests/harness/tests/gate_load.rs",
+    "tests/harness/tests/grant_e2e.rs",
+    "tests/harness/tests/http_endpoint.rs",
+    "tests/harness/tests/issuer_e2e.rs",
+    "tests/harness/tests/jwks_e2e.rs",
+    "tests/harness/tests/jwt_svid.rs",
+    "tests/harness/tests/keypackage_e2e.rs",
+    "tests/harness/tests/operation_scope.rs",
+    "tests/harness/tests/oracle_e2e.rs",
+    "tests/harness/tests/portfolio_authority_e2e.rs",
+    "tests/harness/tests/relying_party.rs",
+    "tests/harness/tests/revocation_e2e.rs",
+    "tests/harness/tests/rsc_verify.rs",
+    "tests/harness/tests/service_dns.rs",
+    "tests/harness/tests/state_store_e2e.rs",
+    "tests/harness/tests/state_store_lattice_e2e.rs",
+    "tests/harness/tests/storage_custodian_e2e.rs",
+    "tests/harness/tests/storage_key.rs",
+    "tests/harness/tests/storage_key_erase.rs",
+    "tests/harness/tests/storage_key_exchange_e2e.rs",
+    "tests/harness/tests/storage_key_renew.rs",
+    "tests/harness/tests/token_endpoint_e2e.rs",
+    "tests/harness/tests/transfer_grant.rs",
+    "tests/harness/tests/typed_exchange.rs",
+    "tests/harness/tests/unit_mls.rs",
+    "tests/harness/tests/unit_webauthn.rs",
+]
+lints = ["clippy::expect_used"]
+reason = """Test drivers: expect is how a failed expectation becomes a test failure."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/harness/tests/support/"
-reason = """Each e2e suite mounts this support module by #[path] and drives only the part of the graph it tests, so every compile leaves a different part unused."""
+files = [
+    "tests/harness/tests/authcode_e2e.rs",
+    "tests/harness/tests/custody_authority_e2e.rs",
+    "tests/harness/tests/grant_e2e.rs",
+]
+lints = ["clippy::unwrap_used"]
+reason = """Test drivers: unwrap is how a failed expectation becomes a test failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/custody_authority.rs",
+    "tests/harness/tests/relying_party.rs",
+    "tests/harness/tests/storage_custodian_e2e.rs",
+    "tests/harness/tests/storage_key_erase.rs",
+    "tests/harness/tests/storage_key_renew.rs",
+    "tests/harness/tests/support/mod.rs",
+]
+lints = ["dead_code"]
+reason = """Suites #[path]-mount shared fragments and the e2e support module; each uses the \
+part it tests."""
 
 [ci.test]
 # No e2e wrapper script. Required-ness is read from the environment by the

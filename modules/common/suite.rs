@@ -25,11 +25,6 @@
 //! table would have to pretend that a certificate profile and a JOSE `alg`
 //! are the same registry.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// No suite. Never valid on a wire: a credential that does not say what
 /// signed it cannot be checked, and defaulting one would pick the answer
 /// for the caller.

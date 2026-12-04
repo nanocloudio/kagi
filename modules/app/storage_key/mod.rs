@@ -39,12 +39,6 @@
 //! authenticate themselves, with a proof by the enrolled device key.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -58,30 +52,30 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/exchange_peer.rs"]
-mod exchange_peer;
+pub mod exchange_peer;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 use abi::contracts::key_vault;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/storage_key.rs"]
-mod storage_key;
+pub mod storage_key;
 #[path = "../../common/storage_key_service.rs"]
-mod storage_key_service;
+pub mod storage_key_service;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 
 use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
@@ -89,8 +83,6 @@ use abi::contracts::exchange_http::{self as http, Http};
 use auth_wire::assurance::{AssuranceLevel, AuthMethod, Evidence};
 use storage_key as sk;
 use storage_key_service::{self as svc, Port};
-
-const STEP_DID_WORK: i32 = 2;
 
 /// Messages taken per port per step. A ledger answer can cost a signature
 /// verification and a sign, a request a proof and an evidence check; four
@@ -128,7 +120,7 @@ struct ModuleState {
 
     /// The storage-grant signing key, as a vault label.
     key: issuer_key::IssuerKey,
-    /// A key record whose key the vault could not open yet (`E_AGAIN`),
+    /// A key record whose key the vault could not open yet (`answer::RETRY`),
     /// handled again each step before any newer one.
     key_pending: issuer_key::PendingRecord,
     /// Scratch for one vault SIGN over a record's signed prefix.
@@ -313,7 +305,7 @@ impl svc::Host for ModuleHost<'_> {
             }
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "bounded against i32::MAX above"
+                reason = "bounded against i32::MAX above (`want`)"
             )]
             let want = frame.len() as i32;
             (self.sys.channel_write)(chan, frame.as_ptr(), frame.len()) == want
@@ -402,14 +394,10 @@ fn enrolment_assurance(record: &[u8]) -> u8 {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`storage_key::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -647,7 +635,7 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
 }
 
 /// Act on one key ADD record. True when the vault could not open its key
-/// yet (`E_AGAIN`), so the record is to be handled again on a later step.
+/// yet (`answer::RETRY`), so the record is to be handled again on a later step.
 ///
 /// # Safety
 ///
@@ -674,7 +662,7 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
     s.key.close(sys);
     match s.key.open_status(sys, rec.suite, rec.key_ref) {
         0 => s.announce = 1,
-        E_AGAIN => return true,
+        answer::RETRY => return true,
         _ => {}
     }
     false

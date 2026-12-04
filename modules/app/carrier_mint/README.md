@@ -32,8 +32,8 @@ All three are required; construction is refused without a key vault.
 
 **Key.** Vault keys are namespaced by module type and owner-only, so the
 minter cannot sign with `tls`'s key; it holds its own under
-`identity_label`. Two instances with one label conflict (`-EBUSY`). A vault
-whose store is not readable yet (`EAGAIN`) is retried every 100 ms and
+`identity_label`. Two instances with one label conflict (`-BUSY`). A vault
+whose store is not readable yet (`RETRY`) is retried every 100 ms and
 nothing is generated in the meantime.
 
 **Certificate.** The key's public point goes out on `identity_req` every

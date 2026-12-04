@@ -62,11 +62,6 @@
 //! [`SKEW_MS`], and is refused once expired. A verifier with no trustworthy
 //! clock refuses rather than skipping the window.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// SHA-256, into a caller's buffer.
 pub type Sha256Fn = fn(&[u8], &mut [u8; 32]);
 

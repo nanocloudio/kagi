@@ -18,11 +18,6 @@
 //! The shared secret is never held here: the caller unseals it from a
 //! `secret_record` envelope, passes the bytes in, and drops them.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Largest HMAC output the fragment buffers (SHA-512 would be 64; kagi mints
 /// SHA-1/SHA-256 only, but the buffer costs nothing).
 pub const MAX_MAC: usize = 64;

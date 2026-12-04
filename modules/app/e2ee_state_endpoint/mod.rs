@@ -49,12 +49,6 @@
 //! * `POST /e2ee/state/commit` advances it, conditionally.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -71,19 +65,19 @@ use fluxor_sdk::crypto::ml_dsa::*;
 include!("../../common/sdk_bridge.rs");
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/device_auth.rs"]
-mod device_auth;
+pub mod device_auth;
 
 /// The request collector sizes its header block from what a device presents,
 /// and it restates that size rather than importing this module. This is what
@@ -94,17 +88,16 @@ const _: () = assert!(
     "a presented credential must fit the request collector's header block"
 );
 #[path = "../../common/dpop.rs"]
-mod dpop;
+pub mod dpop;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/jwk.rs"]
-mod jwk;
+pub mod jwk;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/verify_keyset.rs"]
-mod verify_keyset;
+pub mod verify_keyset;
 
-const STEP_DID_WORK: i32 = 2;
 /// The exchange contract's method byte for `POST`.
 const METHOD_POST: u8 = http::method::POST;
 
@@ -255,14 +248,10 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`e2ee_state_endpoint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -707,7 +696,10 @@ unsafe fn commit(
     endpoint.marker = offered;
     endpoint.payload = [0; MAX_PAYLOAD];
     endpoint.payload[..payload_len].copy_from_slice(&payload[..payload_len]);
-    #[expect(clippy::cast_possible_truncation, reason = "bounded by MAX_PAYLOAD")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by MAX_PAYLOAD (`endpoint.payload_len`)"
+    )]
     {
         endpoint.payload_len = payload_len as u16;
     }

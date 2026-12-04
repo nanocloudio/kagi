@@ -33,11 +33,6 @@
 //! `SHA-256(raw subjectPublicKey)` and is not a naming question: it lives with
 //! the certificate types on the host, where the certificate does.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Reserved class segment for email-bound device identities.
 pub const CLASS_DEVICE: &[u8] = b"device";
 /// Reserved class segment for Kubernetes / workload service accounts.

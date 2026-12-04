@@ -66,11 +66,6 @@
 //! without the ledger having to enumerate them, and forces the reconnect the
 //! RFC requires rather than risking duplicate key or counter use.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::storage_key as sk;
 
 pub type Sha256Fn = fn(&[u8], &mut [u8; 32]);
@@ -683,7 +678,7 @@ pub fn attestation_challenge(sha: Sha256Fn, req: &IssueRequest<'_>) -> [u8; 32] 
 /// names the destination host — `None` when it did not.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is one independently established fact the decision rests on"
+    reason = "each argument is one independently established fact the decision rests on (`decide_issue`)"
 )]
 pub fn decide_issue(
     sha: Sha256Fn,
@@ -874,7 +869,7 @@ pub struct EnrolledHost {
 /// generation for the caller to set) — the KTGR this transfer is.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is one independently established fact the decision rests on"
+    reason = "each argument is one independently established fact the decision rests on (`decide_custody_check`)"
 )]
 pub fn decide_custody_check(
     sha: Sha256Fn,

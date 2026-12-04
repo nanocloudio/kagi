@@ -35,11 +35,6 @@
 //! Pure `no_std`, allocation-free; the digest, the signature and the
 //! randomness are the caller's.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the minter module and the host harness; each uses a subset"
-)]
-
 use crate::b64;
 use crate::x509_leaf;
 

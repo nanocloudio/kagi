@@ -14,11 +14,6 @@
 //! caller's job; what happens to the bytes afterwards is
 //! [`thumbprint_from_canonical`], which is here.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 // Cross-fragment reference: every PIC module and the host harness mount
 // b64.rs at the crate root as `b64`.
 use crate::b64;

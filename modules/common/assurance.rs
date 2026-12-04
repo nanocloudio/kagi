@@ -30,11 +30,6 @@
 //! kagi minted must agree with kagi about what `aal2` means, or a policy
 //! written to demand two factors quietly accepts one.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Evidence as it travels between modules and rests in a record.
 ///
 /// A flat, fixed-width form: no allocator, no JSON, and the same four fields

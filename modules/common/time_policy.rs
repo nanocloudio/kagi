@@ -23,11 +23,6 @@
 //! second is an outage; the first is a bypass. So the table's default is to
 //! require, and the exceptions are individually argued.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Offsets into the `timer::TRUSTED_UNIX` record. Mirrors
 /// `abi::kernel_abi::trusted_time`, which a `no_std` fragment cannot reach
 /// because it is not mounted here — the numbers are the contract.

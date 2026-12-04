@@ -48,11 +48,6 @@
 //! | 0xA0–0xA1 | `custody_authority_service::ready` (`CUSTODY_READY` request, reply) |
 //! | 0xC0– | the lattice adapter |
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 #[path = "suite.rs"]
 pub mod suite_mod;
 pub use suite_mod as suite;
@@ -379,7 +374,10 @@ impl<'a> PayloadWriter<'a> {
         if b.len() > usize::from(u8::MAX) {
             return Err(WireError::FieldTooLong);
         }
-        #[expect(clippy::cast_possible_truncation, reason = "bounded by u8::MAX above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bounded by u8::MAX above (`self.u8(b.len() as u8`)"
+        )]
         self.u8(b.len() as u8)?;
         self.bytes(b)
     }

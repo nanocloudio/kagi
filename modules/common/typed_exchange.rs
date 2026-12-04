@@ -56,11 +56,6 @@
 //! Pure `no_std`, no syscalls: the module moves the bytes, and a host suite
 //! drives the same code.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::abi::contracts::exchange::{self as x, ExchangeId, Record};
 use crate::abi::contracts::exchange_http::{self as http, Http};
 use crate::auth_wire;

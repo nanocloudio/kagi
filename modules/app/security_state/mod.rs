@@ -46,7 +46,7 @@
 //!
 //! ## A read that waits decides nothing
 //!
-//! Each of those reads may answer `EAGAIN` — not yet — and on the board's
+//! Each of those reads may answer `RETRY` — not yet — and on the board's
 //! replicated store they do. That is neither "no such record" nor "no
 //! store", so it is answered as neither: the read is held in one slot, its
 //! requester gets no reply, no further request is drained, and the stage
@@ -56,12 +56,6 @@
 //! machine; the host harness drives it against a provider that waits.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -71,17 +65,17 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/lattice_kv.rs"]
-mod lattice_kv;
+pub mod lattice_kv;
 #[path = "../../common/object_read.rs"]
-mod object_read;
+pub mod object_read;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 
 use state_wire::StateRequest;
 
@@ -164,21 +158,12 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.backend = p_u8(d, len, 0, BACKEND_OBJECT); };
 }
 
-// `state_wire` decides on these without the SDK in reach; the two must agree.
-const _: () = {
-    use abi::kernel_abi::errno;
-    assert!(state_wire::EAGAIN == errno::EAGAIN);
-    assert!(state_wire::ENXIO == errno::ENXIO);
-    assert!(state_wire::EEXIST == errno::EEXIST);
-    assert!(state_wire::ERETAINED == errno::ERETAINED);
-};
-
 const BACKEND_OBJECT: u8 = 0;
 const BACKEND_LATTICE: u8 = 1;
 
 /// A write the `object` provider took but has not decided.
 ///
-/// `EINPROGRESS` is not a failure and not a success: it means the request
+/// `IN_PROGRESS` is not a failure and not a success: it means the request
 /// was accepted and the answer is not ready, and the caller asks again with
 /// BYTE-IDENTICAL arguments. Reporting it as `ST_UNAVAILABLE` would tell a
 /// caller there is no ledger while the write is still on its way to landing
@@ -206,7 +191,7 @@ struct WritePending {
     key_len: usize,
     corr: u32,
     client: u8,
-    /// A `DELETE` answers `ENXIO` for a key that was not there and checks no
+    /// A `DELETE` answers `NOT_FOUND` for a key that was not there and checks no
     /// fence; a `PUT` does neither.
     is_delete: bool,
 }
@@ -234,9 +219,9 @@ const READ_GET: u8 = 1;
 /// The `HEAD` after a decided write, for the etag its `ACK` carries.
 const READ_ETAG: u8 = 2;
 
-/// A read the `object` provider answered `EAGAIN` to: not yet.
+/// A read the `object` provider answered `RETRY` to: not yet.
 ///
-/// A waiting read decides nothing. `EAGAIN` is neither absence nor a failed
+/// A waiting read decides nothing. `RETRY` is neither absence nor a failed
 /// store, so answering it `ST_NOT_FOUND` or `ST_UNAVAILABLE` says something
 /// the store never said; and a write's `ACK` sent before its etag `HEAD`
 /// answers would tell the caller there is nothing to chain against. The
@@ -367,7 +352,7 @@ struct ModuleState {
     /// Writes the provider took without deciding. A rising count is a slow
     /// store, not a broken one — it is the back-pressure made visible.
     state_pending: u32,
-    /// Reads the provider answered `EAGAIN` to, one per step held. Like
+    /// Reads the provider answered `RETRY` to, one per step held. Like
     /// `state_pending`, a slow store made visible, never a broken one.
     state_read_pending: u32,
     state_malformed: u32,
@@ -413,14 +398,10 @@ unsafe fn match_authority(d: *const u8, len: usize) -> u8 {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`security_state::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -488,7 +469,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         if !s.probed {
             probe(s, sys);
-            // A probe the provider answered `EAGAIN` decided nothing; no
+            // A probe the provider answered `RETRY` decided nothing; no
             // request is answered until it has. They wait in the channel.
             if !s.probed {
                 return StepReturn::Continue;
@@ -553,8 +534,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
 /// Decide, once, whether a conditional-write provider is present.
 ///
-/// A `HEAD` on a key that was never written answers `ENXIO` from a working
-/// provider and `ENOSYS` from one that does not implement the op at all. The
+/// A `HEAD` on a key that was never written answers `NOT_FOUND` from a working
+/// provider and `UNKNOWN_OP` from one that does not implement the op at all. The
 /// first is a healthy store; the second is not a store this module can use.
 ///
 /// # Safety
@@ -614,16 +595,16 @@ unsafe fn probe(s: &mut ModuleState, sys: &SyscallTable) {
         i += 1;
     }
     let rc = head_object(s, sys, PROBE_KEY.len());
-    if rc == object_read::EAGAIN {
+    if rc == answer::RETRY {
         // Not yet: neither absent nor present. Asked again next step.
         s.probed = false;
         return;
     }
-    // `ENXIO` — absent — is the expected healthy answer. Anything that is not
+    // `NOT_FOUND` — absent — is the expected healthy answer. Anything that is not
     // a real answer about a key means there is no conditional store here.
-    if rc == abi::kernel_abi::errno::ENOSYS
-        || rc == abi::kernel_abi::errno::EINVAL
-        || rc == abi::kernel_abi::errno::ENODEV
+    if rc == abi::kernel_abi::answer::UNKNOWN_OP
+        || rc == abi::kernel_abi::answer::INVALID
+        || rc == abi::kernel_abi::answer::NO_DEVICE
     {
         s.unavailable = true;
         dev_log(
@@ -896,10 +877,10 @@ impl object_read::ObjectReads for Port<'_> {
     fn open(&mut self) -> i32 {
         let mut key_arg = [0u8; abi::contracts::storage::object::key::arg_len(MAX_COMPOSED_KEY)];
         let Some(key) = self.s.key_buf.get(..self.key_len) else {
-            return abi::kernel_abi::errno::EINVAL;
+            return abi::kernel_abi::answer::INVALID;
         };
         let Some(len) = abi::contracts::storage::object::key::encode(&mut key_arg, key) else {
-            return abi::kernel_abi::errno::EINVAL;
+            return abi::kernel_abi::answer::INVALID;
         };
         // SAFETY: as `head`; `key_arg` holds `len` initialised bytes.
         unsafe {
@@ -967,7 +948,7 @@ fn take_fence(fence: &mut [u8; FENCE_CAP], arg: &[u8]) {
 /// Write a record under a precondition.
 ///
 /// `absent` selects the create-only precondition; otherwise the caller's etag
-/// is the guard. A provider `EAGAIN` is a lost race, which is `ST_CONFLICT`
+/// is the guard. A provider `RETRY` is a lost race, which is `ST_CONFLICT`
 /// and never a generic error — the caller must be able to tell "someone else
 /// won" from "the store is broken".
 ///
@@ -1126,7 +1107,7 @@ unsafe fn finish_write(s: &mut ModuleState, sys: &SyscallTable, p: WritePending,
 
     // Re-read the etag the write produced so the caller can chain a
     // compare-and-swap without a further round trip. The `HEAD` is a read,
-    // and it may answer `EAGAIN`: then the `ACK` is held until it answers,
+    // and it may answer `RETRY`: then the `ACK` is held until it answers,
     // because `ST_OK` with an empty etag would tell the caller there is
     // nothing to chain against. The write itself is decided and stands.
     s.read_pending = ReadPending {
@@ -1194,8 +1175,8 @@ unsafe fn do_delete(
 }
 
 /// `HEAD` the first `key_len` bytes of `s.key_buf` into `s.head_buf`.
-/// Returns the provider's result: bytes written, or a negative errno —
-/// `EAGAIN` among them, which the caller holds rather than decides on.
+/// Returns the provider's result: bytes written, or a negative answer —
+/// `RETRY` among them, which the caller holds rather than decides on.
 ///
 /// # Safety
 ///
@@ -1205,10 +1186,10 @@ unsafe fn head_object(s: &mut ModuleState, sys: &SyscallTable, key_len: usize) -
     // provider that writes no fence leaves the zero fence, `Volatile`, the
     // weakest, so silence fails closed.
     let Some(key) = s.key_buf.get(..key_len) else {
-        return abi::kernel_abi::errno::EINVAL;
+        return abi::kernel_abi::answer::INVALID;
     };
     if abi::contracts::storage::object::head::encode_request(&mut s.head_buf, key).is_none() {
-        return abi::kernel_abi::errno::EINVAL;
+        return abi::kernel_abi::answer::INVALID;
     }
     let rc = (sys.provider_call)(
         -1,

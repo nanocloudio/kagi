@@ -34,11 +34,6 @@
 //! (`scheme://authority`, what clients connect to) and the expected target
 //! URI is that origin followed by the request's path.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::b64;
 use crate::jwk::Sha256Fn;
 

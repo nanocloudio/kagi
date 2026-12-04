@@ -51,11 +51,6 @@
 //!
 //! Pure `no_std`, allocation-free; mounts `crate::rpki`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the module and the host suite; each uses a subset of the surface"
-)]
-
 use crate::rpki::{
     self, afi_family, bit_prefix, der_uint, expect, tlv, Crypto, Prefix, Refusal as RpkiRefusal,
 };

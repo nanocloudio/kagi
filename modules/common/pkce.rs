@@ -3,11 +3,6 @@
 //! Pure `no_std` fragment mirroring the host redeem path: the challenge is
 //! `b64url(sha256(verifier))` and the comparison is constant-time.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use crate::b64;
 use crate::jwk::Sha256Fn;
 

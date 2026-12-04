@@ -41,18 +41,21 @@
 //! certified (an industrial sensor renews daily; a consumer device may be
 //! unpowered for weeks), and the bounds are the deployment's.
 //!
+//! **Where a server is reached.** A leaf may name hosts: `dns`, each name
+//! under the graph's `dns_suffix`, and `ip`, IPv4 literals (comma-separated,
+//! at most four) when the graph's `ip_sans` is set, written as `iPAddress`
+//! entries after the `dNSName`s. A client that dials an address checks it
+//! against those and never against a name, so a server a device reaches by
+//! its node's address needs one. One entry the authority may not sign
+//! refuses the request whole (400 `dns name not allowed` / `ip address not
+//! allowed`).
+//!
 //! `GET /pki/ca` answers with the authority's own self-signed certificate —
 //! the trust root a relying party chains to. Serving it is not a convenience:
 //! a CA whose certificate had to be copied out of band is a CA whose
 //! certificate goes stale somewhere.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -64,30 +67,29 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/der.rs"]
-mod der;
+pub mod der;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 use abi::contracts::key_vault;
 #[path = "../../common/spiffe.rs"]
-mod spiffe;
+pub mod spiffe;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 
-const STEP_DID_WORK: i32 = 2;
 /// The exchange contract's method byte for `POST`.
 const METHOD_POST: u8 = http::method::POST;
 
@@ -141,6 +143,12 @@ struct ModuleState {
     /// has no claim to. Unset = no DNS names at all.
     dns_suffix: [u8; MAX_FIELD],
     dns_suffix_len: u16,
+    /// Whether a request may name IPv4 addresses (`ip`) as iPAddress SANs: a
+    /// server a client reaches by address is checked against those, never
+    /// against a dNSName. A graph parameter, off by default: an authority
+    /// whose callers may choose their own addresses is one the deployment
+    /// decided on, as it decides `dns_suffix`.
+    ip_sans: u8,
     /// The identity classes this authority issues, comma-separated
     /// (`device`, `host`, `operator`); `device` alone when unset. A graph
     /// parameter: a host identity authorises ownership-changing control acts
@@ -159,7 +167,7 @@ struct ModuleState {
     /// `auth_wire::suite` the labelled key is opened under.
     label_suite: u16,
     /// A `signing_key` record whose key the vault could not open yet
-    /// (`E_AGAIN`), handled again each step before any newer one.
+    /// (`answer::RETRY`), handled again each step before any newer one.
     key_pending: issuer_key::PendingRecord,
 
     /// The bounds a certificate's lifetime is clamped to, in seconds. Graph
@@ -200,7 +208,10 @@ fluxor_rt::define_params! {
             s.issuer_cn[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`s.issuer_cn_len`)"
+        )]
         {
             s.issuer_cn_len = n as u16;
         }
@@ -213,7 +224,10 @@ fluxor_rt::define_params! {
             s.dns_suffix[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`s.dns_suffix_len`)"
+        )]
         {
             s.dns_suffix_len = n as u16;
         }
@@ -243,7 +257,10 @@ fluxor_rt::define_params! {
             s.issue_classes[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`s.issue_classes_len`)"
+        )]
         {
             s.issue_classes_len = n as u16;
         }
@@ -257,6 +274,10 @@ fluxor_rt::define_params! {
         s.max_lifetime_s = p_u32(d, len, 0, MAX_LIFETIME_SECS);
     };
 
+    9, ip_sans, u8, 0 => |s, d, len| {
+        s.ip_sans = u8::from(p_u8(d, len, 0, 0) != 0);
+    };
+
     2, trust_domain, str, 0 => |s, d, len| {
         let n = if len > MAX_FIELD { MAX_FIELD } else { len };
         let mut i = 0usize;
@@ -264,7 +285,10 @@ fluxor_rt::define_params! {
             s.trust_domain[i] = *d.add(i);
             i += 1;
         }
-        #[expect(clippy::cast_possible_truncation, reason = "clamped to MAX_FIELD above")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_FIELD above (`certificate_endpoint::s.trust_domain_len`)"
+        )]
         {
             s.trust_domain_len = n as u16;
         }
@@ -273,14 +297,10 @@ fluxor_rt::define_params! {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`certificate_endpoint::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -321,6 +341,7 @@ pub extern "C" fn module_new(
         s.trust_domain_len = 0;
         s.dns_suffix = [0; MAX_FIELD];
         s.dns_suffix_len = 0;
+        s.ip_sans = 0;
         s.issue_classes = [0; MAX_FIELD];
         s.issue_classes_len = 0;
         s.key_label = [0; auth_wire::MAX_KEY_LABEL];
@@ -423,10 +444,10 @@ unsafe fn open_labelled_key(s: &mut ModuleState, sys: &SyscallTable) {
     let rc = if auth_wire::suite::is_implemented(s.label_suite) {
         s.key.open_status(sys, s.label_suite, &label[..n])
     } else {
-        E_INVAL
+        answer::INVALID
     };
     // The vault cannot answer yet: keep the label and ask on a later step.
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return;
     }
     s.key_label_len = 0;
@@ -485,7 +506,7 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
 }
 
 /// Act on one `signing_key` ADD record. True when the vault could not open
-/// its key yet (`E_AGAIN`), so the record is to be handled again.
+/// its key yet (`answer::RETRY`), so the record is to be handled again.
 ///
 /// # Safety
 ///
@@ -511,7 +532,7 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
     s.key.close(sys);
     match s.key.open_status(sys, rec.suite, rec.key_ref) {
         0 => {}
-        E_AGAIN => return true,
+        answer::RETRY => return true,
         _ => return false,
     }
     s.key_suite = rec.suite;
@@ -591,9 +612,11 @@ unsafe fn handle_request(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
     let mut ed25519_key = [0u8; 32];
     let mut p256_point = [0u8; 65];
     let mut dns = [0u8; MAX_DNS];
+    let mut ip_list = [0u8; MAX_IP_LIST];
     let lifetime: u64;
-    let (subject_len, tenant_len, device_len, key_bytes, dns_len, class_len, fixed_len) = {
+    let (subject_len, tenant_len, device_len, key_bytes, dns_len, class_len, fixed_len, ip_len) = {
         let dns_len = json_string(body, b"dns", &mut dns);
+        let ip_len = json_string(body, b"ip", &mut ip_list);
         let subject_len = json_string(body, b"subject", &mut subject);
         let tenant_len = json_string(body, b"tenant", &mut tenant);
         let device_len = json_string(body, b"device", &mut device);
@@ -637,6 +660,7 @@ unsafe fn handle_request(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
             dns_len,
             class_len,
             fixed_len,
+            ip_len,
         )
     };
     // DNS names, when asked for: each must be a plain hostname ending in the
@@ -660,6 +684,30 @@ unsafe fn handle_request(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
         );
         return;
     }
+    // IPv4 addresses, when asked for and this authority issues them: each a
+    // dotted quad, at most `MAX_IPS`. One that is not refuses the request
+    // whole, as a DNS name outside the suffix does.
+    let mut ipv4 = [[0u8; 4]; MAX_IPS];
+    let ip_n = if ip_len == 0 {
+        Some(0)
+    } else if s.ip_sans == 0 {
+        None
+    } else {
+        ipv4_list(&ip_list[..ip_len], &mut ipv4)
+    };
+    let Some(ip_n) = ip_n else {
+        s.certificate_malformed = s.certificate_malformed.saturating_add(1);
+        respond(
+            s,
+            sys,
+            &id,
+            credit,
+            400,
+            b"application/json",
+            br#"{"error":"invalid_request","error_description":"ip address not allowed"}"#,
+        );
+        return;
+    };
     let subject_key = match key_bytes {
         32 => der::SubjectKey::Ed25519(&ed25519_key),
         // An uncompressed point starts 0x04; a compressed one would need the
@@ -823,6 +871,7 @@ unsafe fn handle_request(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
             now + lifetime,
             &san[..san_len],
             &dns[..dns_len],
+            &ipv4[..ip_n],
             &ids,
         )
         .is_err()
@@ -1220,6 +1269,41 @@ fn write_pem(der_bytes: &[u8], out: &mut [u8]) -> Option<usize> {
 
 /// Longest `dns` list (comma-separated names) a request may carry.
 const MAX_DNS: usize = 512;
+
+/// Longest `ip` list (comma-separated IPv4 literals) a request may carry,
+/// and the most addresses in it.
+const MAX_IP_LIST: usize = 64;
+const MAX_IPS: usize = 4;
+
+/// A comma-separated list of IPv4 dotted quads (`192.168.1.20`: four
+/// decimal octets, no leading zeros) into `out`, their count; `None` for an
+/// entry that is not one, one listed twice, or more than `MAX_IPS`.
+fn ipv4_list(list: &[u8], out: &mut [[u8; 4]; MAX_IPS]) -> Option<usize> {
+    let mut n = 0usize;
+    for entry in list.split(|&b| b == b',') {
+        let mut ip = [0u8; 4];
+        let mut octets = 0usize;
+        for part in entry.split(|&b| b == b'.') {
+            if octets == 4
+                || part.is_empty()
+                || part.len() > 3
+                || (part.len() > 1 && part[0] == b'0')
+                || !part.iter().all(u8::is_ascii_digit)
+            {
+                return None;
+            }
+            let v = part.iter().fold(0u32, |a, &c| a * 10 + u32::from(c - b'0'));
+            *ip.get_mut(octets)? = u8::try_from(v).ok()?;
+            octets += 1;
+        }
+        if octets != 4 || n == MAX_IPS || out[..n].contains(&ip) {
+            return None;
+        }
+        out[n] = ip;
+        n += 1;
+    }
+    Some(n)
+}
 
 /// Every comma-separated name is `[a-z0-9-.]`, at most 253 bytes, and ends in
 /// `suffix` (which must be set).

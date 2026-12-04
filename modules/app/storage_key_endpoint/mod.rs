@@ -9,12 +9,6 @@
 //! envelope, and the service's `msg::REPLY` payload is the HTTP answer.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -24,17 +18,17 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/http_endpoint.rs"]
-mod http_endpoint;
+pub mod http_endpoint;
 
 use abi::contracts::exchange::{self as x, ExchangeId};
 use abi::contracts::exchange_http as http;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/storage_key_endpoint.rs"]
-mod endpoint;
+pub mod endpoint;
 /// The vault's record layouts the mounted storage-key fragments read. This
 /// module makes no vault call, so it takes the layouts and not the contract.
 mod key_vault {
@@ -45,13 +39,13 @@ mod key_vault {
     pub use fluxor_abi::contracts::key_vault::usage;
 }
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/storage_key.rs"]
-mod storage_key;
+pub mod storage_key;
 #[path = "../../common/storage_key_service.rs"]
-mod storage_key_service;
+pub mod storage_key_service;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 
 use typed_exchange::Answer;
 
@@ -64,7 +58,6 @@ const PORT_OUTPUT: u8 = 1;
 /// faster than it can decide.
 const MAX_REQUESTS_PER_STEP: usize = 4;
 const BUF: usize = x::RECORD_MAX;
-const STEP_DID_WORK: i32 = 2;
 
 #[repr(C)]
 struct State {
@@ -109,10 +102,6 @@ mod params_def {
 }
 
 fluxor_rt::module_facts! { state: State }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state`/`syscalls` are the loader-owned

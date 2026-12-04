@@ -26,12 +26,6 @@
 //! undeclared refuses to construct).
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -45,41 +39,41 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/b64.rs"]
-mod b64;
+pub mod b64;
 #[path = "../../common/carrier_auth.rs"]
-mod carrier_auth;
+pub mod carrier_auth;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/exchange_peer.rs"]
-mod exchange_peer;
+pub mod exchange_peer;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/jose.rs"]
-mod jose;
+pub mod jose;
 #[path = "../../common/key_custody.rs"]
-mod key_custody;
+pub mod key_custody;
 use abi::contracts::key_vault;
 #[path = "../../common/spiffe.rs"]
-mod spiffe;
+pub mod spiffe;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/storage_key.rs"]
-mod storage_key;
+pub mod storage_key;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/transfer_grant.rs"]
-mod transfer_grant;
+pub mod transfer_grant;
 #[path = "../../common/transfer_grant_service.rs"]
-mod transfer_grant_service;
+pub mod transfer_grant_service;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 #[path = "../../common/x509_leaf.rs"]
-mod x509_leaf;
+pub mod x509_leaf;
 
 /// The carrier verifier, with the JOSE fragments it reads in scope.
-mod cert_bound_identity {
+pub mod cert_bound_identity {
     use crate::{b64, jose};
     include!("../../common/cert_bound_identity.rs");
 }
@@ -89,7 +83,6 @@ use abi::contracts::exchange_http::{self as http, Http};
 use transfer_grant as tg;
 use transfer_grant_service::{self as svc};
 
-const STEP_DID_WORK: i32 = 2;
 const MAX_REQUESTS_PER_STEP: usize = 2;
 const MAX_LEDGER_PER_STEP: usize = 4;
 const MSG_BUF: usize = 4096;
@@ -153,7 +146,7 @@ macro_rules! str_param {
         }
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "clamped to MAX_FIELD above"
+            reason = "clamped to MAX_FIELD above (`transfer_grant::len_field`)"
         )]
         {
             $s.$len_field = n as u8;
@@ -333,7 +326,7 @@ impl svc::Host for ModuleHost<'_> {
             }
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "bounded against i32::MAX above"
+                reason = "bounded against i32::MAX above (`transfer_grant::want`)"
             )]
             let want = frame.len() as i32;
             (self.sys.channel_write)(self.out_ledger, frame.as_ptr(), frame.len()) == want
@@ -371,14 +364,10 @@ impl svc::Host for ModuleHost<'_> {
 
 fluxor_rt::module_facts! { state: ModuleState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "fluxor module ABI entry point: the runtime owns these pointers \
-              and the signature is fixed by the contract"
+              and the signature is fixed by the contract (`transfer_grant::module_new`)"
 )]
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -672,7 +661,7 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
     s.key.close(sys);
     match s.key.open_status(sys, rec.suite, rec.key_ref) {
         0 => s.announce = 1,
-        E_AGAIN => return true,
+        answer::RETRY => return true,
         _ => {}
     }
     false

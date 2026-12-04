@@ -25,16 +25,10 @@
 //! beats its outcome instead, every cycle — absence that recurs, not
 //! absence that scrolls off:
 //!
-//!   [bench] s=<suite> open=fail rc=-<errno>
+//!   [bench] s=<suite> open=fail rc=-<answer>
 //!   [bench] s=<suite> open=recovered tries=<n>
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -49,9 +43,9 @@ use fluxor_sdk::crypto::sha256::*;
 include!("../../common/sdk_bridge.rs");
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 
 use abi::contracts::key_vault;
 
@@ -124,7 +118,7 @@ struct ModuleState {
     keys: [issuer_key::IssuerKey; SUITES.len()],
     open_ok: [bool; SUITES.len()],
     /// The raw OPEN_OR_GENERATE rc per suite when open failed, so the
-    /// recurring fail beat names the errno instead of a bare fact.
+    /// recurring fail beat names the answer instead of a bare fact.
     open_rc: [i32; SUITES.len()],
     /// Open attempts per suite, so a recovery beat can say how many tries
     /// the cold-boot transient cost.
@@ -156,10 +150,6 @@ struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -297,7 +287,8 @@ unsafe fn emit_beat(s: &mut ModuleState, sys: &SyscallTable) {
     let op: &[u8] = match s.op {
         OP_SIGN => b" op=sign",
         OP_VERIFY => b" op=vrfy",
-        _ => b" op=hash",
+        OP_HASH => b" op=hash",
+        _ => b" op=?",
     };
     let mut line = [0u8; 96];
     let mut at = 0usize;
@@ -456,11 +447,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 verified
             }
-            _ => {
+            OP_HASH => {
                 // What a thumbprint costs: one SHA-256 over the public key.
                 let _ = sha256(s.keys[i].public_key());
                 true
             }
+            // `op` wraps at OPS before a step reaches here.
+            _ => false,
         };
         let t1 = dev_micros(sys);
 

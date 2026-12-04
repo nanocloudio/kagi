@@ -27,11 +27,6 @@
 //! either way. A refusal is visible at configuration time, which is the
 //! only point at which anyone can still act on it.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Custody ordinals, mirroring `key_vault::custody`.
 ///
 /// Ordered by what they isolate against, so a policy says "at least this"

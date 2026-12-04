@@ -34,12 +34,6 @@
 //! domain host certificates name; required when `cert_in` is wired).
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other kagi modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -53,37 +47,36 @@ use fluxor_sdk::crypto::p256::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/auth_wire.rs"]
-mod auth_wire;
+pub mod auth_wire;
 #[path = "../../common/chan.rs"]
-mod chan;
+pub mod chan;
 #[path = "../../common/custody_authority_service.rs"]
-mod custody_authority_service;
+pub mod custody_authority_service;
 #[path = "../../common/issuer_key.rs"]
-mod issuer_key;
+pub mod issuer_key;
 #[path = "../../common/key_custody.rs"]
-mod key_custody;
+pub mod key_custody;
 use abi::contracts::key_vault;
 #[path = "../../common/spiffe.rs"]
-mod spiffe;
+pub mod spiffe;
 #[path = "../../common/state_wire.rs"]
-mod state_wire;
+pub mod state_wire;
 #[path = "../../common/storage_key.rs"]
-mod storage_key;
+pub mod storage_key;
 #[path = "../../common/time_policy.rs"]
-mod time_policy;
+pub mod time_policy;
 #[path = "../../common/transfer_grant.rs"]
-mod transfer_grant;
+pub mod transfer_grant;
 #[path = "../../common/typed_exchange.rs"]
-mod typed_exchange;
+pub mod typed_exchange;
 #[path = "../../common/x509_leaf.rs"]
-mod x509_leaf;
+pub mod x509_leaf;
 
 use abi::contracts::exchange::{self as x, Collector, ExchangeId};
 use abi::contracts::exchange_http::{self as http, Http};
 use custody_authority_service::{self as ca, ready, Authority};
 use transfer_grant as tg;
 
-const STEP_DID_WORK: i32 = 2;
 const MAX_FIELD: usize = 64;
 const MSG_BUF: usize = 2048;
 /// Exchanges being collected at once.
@@ -356,10 +349,6 @@ impl ca::Host for ModuleHost<'_> {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -823,6 +812,6 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
         return false;
     }
     s.key.close(sys);
-    // E_AGAIN: the vault is not ready; the record is held and retried.
-    s.key.open_status(sys, rec.suite, rec.key_ref) == E_AGAIN
+    // answer::RETRY: the vault is not ready; the record is held and retried.
+    s.key.open_status(sys, rec.suite, rec.key_ref) == answer::RETRY
 }

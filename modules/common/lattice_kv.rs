@@ -39,11 +39,6 @@
 //! lattice's revisions start at 1: revision 0 is not a revision a live key
 //! can hold, so it cannot be confused with a CAS against one.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 // Crate-sibling references, the same convention `state_wire.rs` itself
 // uses for `auth_wire`: every consumer (module or harness) mounts the
 // fragments as crate-level modules, and a self-`#[path]` mount here would
@@ -234,7 +229,7 @@ pub fn encode_request(
     out[15] = op;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "bounded by the u16::MAX check above"
+        reason = "bounded by the u16::MAX check above (`bl`)"
     )]
     let bl = body.len() as u16;
     out[16..18].copy_from_slice(&bl.to_le_bytes());
@@ -315,7 +310,7 @@ fn encode_key_only(key: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "bounded by the u16::MAX check above"
+        reason = "bounded by the u16::MAX check above (`kl in encode_key_only`)"
     )]
     let kl = key.len() as u16;
     out[0..2].copy_from_slice(&kl.to_le_bytes());
@@ -342,7 +337,7 @@ pub fn encode_cas(key: &[u8], witness: u64, value: &[u8], out: &mut [u8]) -> Opt
     let mut p = 0usize;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "bounded by the u16::MAX check above"
+        reason = "bounded by the u16::MAX check above (`kl`)"
     )]
     let kl = key.len() as u16;
     out[p..p + 2].copy_from_slice(&kl.to_le_bytes());

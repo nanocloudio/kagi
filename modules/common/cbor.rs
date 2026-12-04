@@ -12,11 +12,6 @@
 //! against the remaining input, so a truncated or hostile object yields
 //! [`CborError::Truncated`] rather than reading out of bounds.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// How deeply `skip_value` will descend before giving up. An attestation
 /// object is two or three levels deep; the bound stops a crafted object from
 /// driving unbounded recursion.
