@@ -5,35 +5,17 @@
 # the disk in the clear. Wired as `[ci.test] scripts` in fluxor.toml.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-FLUXOR="${FLUXOR_BIN:-fluxor}"
-
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-export XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state"
-export FLUXOR_APPLETS="$work/applets.toml"
+. tools/keychain-e2e-lib.sh
 # A root of this run's own: the account's is never touched.
-FLUXOR_SEAL_KEY="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+FLUXOR_SEAL_KEY="$(random_hex 32)"
 export FLUXOR_SEAL_KEY
 
-fail() { echo "keychain-e2e: $*" >&2; exit 1; }
 "$FLUXOR" install packaging/applet/kagi/workload.toml --name kagi >&2
 "$FLUXOR" install tests/fixtures/keychain_app/workload.toml --name keychain-app >&2
 kagi() { "$FLUXOR" exec kagi -- "$@" </dev/null; }
 app() { "$FLUXOR" exec keychain-app -- "$@" </dev/null; }
 
-# is <what> <expected> <actual>
-is() { [ "$2" = "$3" ] || fail "$1: expected '$2', got '$3'"; }
-# refused <status> <text on stderr> <command …>
-refused() {
-  local want="$1" text="$2" rc=0
-  shift 2
-  "$@" >"$work/out" 2>"$work/err" || rc=$?
-  is "status of '$*'" "$want" "$rc"
-  grep -q -- "$text" "$work/err" || fail "'$*' did not say '$text': $(cat "$work/err")"
-  [ ! -s "$work/out" ] || fail "'$*' was refused and printed: $(cat "$work/out")"
-}
-
-pass="pw-$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+pass="pw-$(random_hex 9)"
 
 # ── The person's tool ──────────────────────────────────────────────────
 kagi store mail/work host=smtp.example.com port=465 username=me "password=$pass"

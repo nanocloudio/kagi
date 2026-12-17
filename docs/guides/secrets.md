@@ -65,6 +65,23 @@ The stack takes the application's name and the person's data directory from the
 launch, so the graph runs as a package (`fluxor exec`, or `fluxor run` of the
 package).
 
+## As a service
+
+A user service finds its user's keychain with nothing in its unit. Lingering
+(`loginctl enable-linger <user>`) starts it at boot with nobody logged in.
+
+A system service has no account's root key, so its unit hands it one, made as
+root (`docs/hosts/linux/runtime.md` in Fluxor):
+
+```ini
+[Service]
+User=mailer
+LoadCredentialEncrypted=fluxor-root:/etc/fluxor/root.cred
+Environment=XDG_DATA_HOME=/var/lib/mailer
+```
+
+Its items are then kept under `/var/lib/mailer/kagi`, apart from any person's.
+
 ## Who may read what
 
 An application owns every item under its package's name: `conclave` reads and

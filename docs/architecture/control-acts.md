@@ -179,9 +179,12 @@ evidence, over the provider's challenge, meets the policy's custody
 transfer is one grant: its state is written `CONSUMED` (the provider wraps
 on the verdict) create-if-absent under the same ledger keys and recovery
 generation as `transfer_grant`'s, and the same evidence again is
-`Replayed`. Only then is the provider answered `0xC5 [flow][sha256
-(evidence)][0]`; any refusal is `0x80 | code`, and a silent ledger refuses
-at the stage deadline. The signed `KTGR` leaves on `grant_out` (`0x4B`).
+`Replayed`. Only then is the provider answered `0xC5 [flow 16]
+[sha256(evidence) 32][0][signer 65]`, `signer` the key enrolled for the
+standby's host: the provider's vault wraps only for evidence that key
+signed, not whichever key the evidence carries. Any refusal is `0x80 |
+code` with a zero `signer`, and a silent ledger refuses at the stage
+deadline. The signed `KTGR` leaves on `grant_out` (`0x4B`).
 The provider's token checks (`0xC2`, the per-flow emission token) are
 relayed whole to Clustor's session directory and its verdicts (`0xC3`)
 back, so one module is the provider's whole authority.

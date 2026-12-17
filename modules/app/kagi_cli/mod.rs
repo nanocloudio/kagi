@@ -57,6 +57,7 @@ fluxor_rt::name_table!(
         b"the item is full, or the storage is",
         b"the item does not open: it was altered, or sealed under another root key",
         b"no keychain is composed",
+        b"this storage has no room for a name that long",
     ]
 );
 
@@ -182,13 +183,21 @@ fn why(rc: i32) -> &'static [u8] {
         answer::NO_SPACE => 5,
         answer::IO_FAILED => 6,
         answer::UNKNOWN_OP | answer::NO_UNIT => 7,
+        answer::INVALID => 8,
         _ => 0,
     })
 }
 
 /// Whether `text` writes a field after its name.
 fn has_field(text: &[u8]) -> bool {
-    text.iter().any(|&c| c == b'.')
+    // Not `contains`: it calls the platform's `memchr`, which a module has none
+    // of.
+    for &c in text {
+        if c == b'.' {
+            return true;
+        }
+    }
+    false
 }
 
 fn fail(s: &mut State, about: &[u8], rc: i32) -> i32 {

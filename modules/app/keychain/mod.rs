@@ -267,7 +267,7 @@ fn aad<'o>(name: &[u8], out: &'o mut [u8; AAD_MAX]) -> &'o [u8] {
 /// Open the `len`-byte file in `buf`, the item left at [`BODY`]: its length.
 fn unseal(s: &mut State, name: &[u8], len: usize) -> Result<usize, i32> {
     let key = key(s)?;
-    if len < BODY + key_vault::aead::TAG_LEN || len > FILE_MAX || s.buf[..NONCE] != MAGIC {
+    if !(BODY + key_vault::aead::TAG_LEN..=FILE_MAX).contains(&len) || s.buf[..NONCE] != MAGIC {
         return Err(answer::IO_FAILED);
     }
     let mut nonce = [0u8; key_vault::aead::NONCE_LEN];
@@ -477,6 +477,11 @@ fn publish(s: &mut State, name: &[u8]) -> Result<i32, i32> {
                 if rc >= 0 {
                     (s.job.file, s.job.done) = (rc, 0);
                     s.job.at = At::Write;
+                }
+                // The directory is there by now, so it is the name the file
+                // system has no room for.
+                if rc == answer::NOT_FOUND {
+                    return Err(answer::INVALID);
                 }
                 rc
             }

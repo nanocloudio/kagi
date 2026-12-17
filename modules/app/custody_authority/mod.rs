@@ -11,7 +11,7 @@
 //!   as the policy demands), the transfer's `KTGR` signed by the grant key
 //!   (`signing_key`, a vault label) and written CONSUMED, create-if-absent,
 //!   in the ledger under its nonce; only then is it answered `0xC5`
-//!   accepting. A replayed transfer, an unknown signer, missing custody, no
+//!   accepting, naming the key enrolled for the standby. A replayed transfer, an unknown signer, missing custody, no
 //!   clock, no key or a silent ledger refuse.
 //! - a **token check** (`0xC2 [token]`) goes to Clustor's session directory
 //!   on `token_out` and its verdict (`0xC3`) back from `token_in`.

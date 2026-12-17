@@ -847,7 +847,7 @@ impl<'a> CustodyCheck<'a> {
         })
     }
 
-    fn signer(&self) -> &'a [u8] {
+    pub(crate) fn signer(&self) -> &'a [u8] {
         &self.evidence[tc_evidence::SIGNER..tc_evidence::SIGNER + tc_evidence::PUB_LEN]
     }
 
@@ -970,24 +970,31 @@ pub fn decide_custody_check(
 
 /// Fluxor's custody-check frame ids (`TCS_MSG_CUSTODY_CHECK` /
 /// `TCS_MSG_CUSTODY_VERDICT`) and the verdict body:
-/// `[flow 16][sha256(evidence) 32][verdict u8]`, 0 accepting.
+/// `[flow 16][sha256(evidence) 32][verdict u8][signer 65]`, 0 accepting.
+/// `signer` is the custody key enrolled for the standby's host: the
+/// provider's vault wraps only for evidence that key signed, whatever key
+/// the evidence carries. A refusal vouches for no key, its `signer` zero.
 pub const MSG_CUSTODY_CHECK: u8 = 0xC4;
 pub const MSG_CUSTODY_VERDICT: u8 = 0xC5;
-pub const CUSTODY_VERDICT_LEN: usize = 16 + 32 + 1;
+pub const CUSTODY_VERDICT_LEN: usize = 16 + 32 + 1 + 65;
 
-/// The verdict body for `check`: 0 accepts; a refusal is `0x80 | code`.
+/// The verdict body for `check`: 0 accepts, naming the enrolled key it
+/// vouches for; a refusal is `0x80 | code`.
 #[must_use]
 pub fn custody_verdict(
     sha: Sha256Fn,
     check: &CustodyCheck<'_>,
-    refusal: Option<Refusal>,
+    decision: Result<&[u8; 65], Refusal>,
 ) -> [u8; CUSTODY_VERDICT_LEN] {
     let mut out = [0u8; CUSTODY_VERDICT_LEN];
     out[..16].copy_from_slice(&check.flow);
     let mut d = [0u8; 32];
     sha(check.evidence, &mut d);
     out[16..48].copy_from_slice(&d);
-    out[48] = refusal.map_or(0, |r| 0x80 | r.code());
+    match decision {
+        Ok(signer) => out[49..].copy_from_slice(signer),
+        Err(r) => out[48] = 0x80 | r.code(),
+    }
     out
 }
 

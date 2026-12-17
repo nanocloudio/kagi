@@ -133,7 +133,7 @@ part it tests."""
 # render the deployment graph templates. The guard fails CI instead.
 # The keychain script is not such a wrapper: it runs the installed `kagi`
 # applet and an application as a person would, one process a command.
-scripts = ["tools/ci-shadow-guard.sh", "tools/ci-docs-coherence.sh", "tools/ci-keychain-e2e.sh"]
+scripts = ["tools/ci-shadow-guard.sh", "tools/ci-docs-coherence.sh", "tools/ci-keychain-e2e.sh", "tools/ci-keychain-board-e2e.sh", "tools/ci-keychain-root-e2e.sh"]
 
 [ci.templates]
 dir = "configs"

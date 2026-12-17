@@ -13,7 +13,8 @@
 //!   `KTGR`, this transfer's) signed, and its single-use state written
 //!   CONSUMED create-if-absent under `(flow, nonce)` — the nonce is the
 //!   challenge's, so the same transfer is granted once and a replay of its
-//!   evidence finds it claimed. Only then the verdict accepts (`0xC5`, 0);
+//!   evidence finds it claimed. Only then the verdict accepts (`0xC5`, 0),
+//!   naming the key enrolled for the standby's host as the evidence's signer;
 //!   the signed grant goes out on `grant_out` for audit. Anything else —
 //!   no clock, no key, an unknown signer, insufficient custody, a claimed
 //!   nonce, the ledger silent past [`STAGE_TIMEOUT_MS`] — refuses, failing
@@ -189,6 +190,8 @@ struct Op {
     deadline_ms: u64,
     flow: [u8; 16],
     evidence_digest: [u8; 32],
+    /// The custody key enrolled for the standby's host.
+    signer: [u8; 65],
     grant: Grant,
     record: [u8; tg::MAX_RECORD],
     record_len: usize,
@@ -202,6 +205,7 @@ impl Op {
         deadline_ms: 0,
         flow: [0; 16],
         evidence_digest: [0; 32],
+        signer: [0; 65],
         grant: Grant::empty(),
         record: [0; tg::MAX_RECORD],
         record_len: 0,
@@ -376,7 +380,7 @@ impl Authority {
         let now = host.now_ms();
         let refuse = |host: &mut H, stats: &mut Stats, r: Refusal| {
             stats.refused = stats.refused.saturating_add(1);
-            verdict(host, &tg::custody_verdict(sha, &check, Some(r)));
+            verdict(host, &tg::custody_verdict(sha, &check, Err(r)));
         };
         if host.issuer_suite() == 0 {
             refuse(host, &mut self.stats, Refusal::NoIssuerKey);
@@ -409,6 +413,17 @@ impl Authority {
                 return;
             }
         };
+        // The enrolment that admitted the standby: a host may be enrolled
+        // under more than one key.
+        let Some(standby) = cfg
+            .hosts
+            .iter()
+            .take(cfg.host_count)
+            .find(|h| h.id == grant.destination && h.public[..] == *check.signer())
+        else {
+            refuse(host, &mut self.stats, Refusal::DestinationMismatch);
+            return;
+        };
         let Some(slot) = self.ops.iter().position(|o| !o.live) else {
             self.stats.busy = self.stats.busy.saturating_add(1);
             refuse(host, &mut self.stats, Refusal::Busy);
@@ -422,6 +437,7 @@ impl Authority {
         op.deadline_ms = now.saturating_add(STAGE_TIMEOUT_MS);
         op.flow = check.flow;
         sha(check.evidence, &mut op.evidence_digest);
+        op.signer = standby.public;
         op.grant = grant;
         if !send(
             host,
@@ -684,7 +700,10 @@ fn verdict_of(op: &Op, refusal: Option<Refusal>) -> [u8; CUSTODY_VERDICT_LEN] {
     let mut out = [0u8; CUSTODY_VERDICT_LEN];
     out[..16].copy_from_slice(&op.flow);
     out[16..48].copy_from_slice(&op.evidence_digest);
-    out[48] = refusal.map_or(0, |r| 0x80 | r.code());
+    match refusal {
+        None => out[49..].copy_from_slice(&op.signer),
+        Some(r) => out[48] = 0x80 | r.code(),
+    }
     out
 }
 
