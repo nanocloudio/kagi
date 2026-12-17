@@ -251,6 +251,27 @@ host's store once and read only that way: the traffic fabric's route seed secret
 seed secret for `"fabric-route-seed.v1" ‖ service ‖ hash_seed_ref`, so the
 directors of a route agree per flow on every host.
 
+## keychain
+
+The `secret` contract's provider: an application's named secrets, one sealed
+file each in the person's data directory. `keychain` derives its key from the
+platform's root at every start, hands it to the graph's `key_vault`, and keeps
+no copy. It shares nothing with `secret_store`, which takes its key from a port
+and serves a channel.
+
+An item is sealed whole, with its name in the associated data, so a file moved
+to another name does not open. An old copy of a file put back does: the platform
+keeps no counter to tell it by. A write goes to a temporary name and is renamed
+over the item, so a reader finds the old item or the new one.
+
+With no root key, or an `fs` that cannot keep a file durably, a write is refused
+and nothing is kept unsealed. One request is worked on at a time; another caller
+is answered `BUSY`.
+
+`kagi_cli` is the `kagi` command. Its graph composes the same `keychain` with
+`operator: yes`, which is what lets it reach every application's items.
+[guides/secrets.md](../guides/secrets.md) covers its use and who may read what.
+
 ## token_mint
 
 Stateless JWS minting, WCET-bounded at four signs per step. The bound is a

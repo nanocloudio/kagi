@@ -1,0 +1,16 @@
+# Workload source manifest for the `kagi` applet, the person's own tool for
+# the secrets their applications keep. `fluxor install kagi --link` registers
+# it, and `kagi <command>` runs it. The module parses its own argv: a value
+# given there would otherwise be written into the run's graph.
+[workload]
+name = "kagi"
+version = "0.0.1"
+role = "cli"
+
+[[implementation]]
+target = "linux"
+graph = "linux.yaml"
+
+[resources]
+state_bytes = 1048576
+buffer_bytes = 131072

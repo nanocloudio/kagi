@@ -1,0 +1,56 @@
+version = "0.1.0"
+timer_class = "agnostic"
+type = "Transformer"
+entry = "mod.rs"
+edition = "2021"
+hardware_targets = ["bcm2712", "linux"]
+
+# The person's own tool for the secrets `keychain` keeps: `kagi store`, `get`,
+# `list`, `rm`, `allow`, `deny`, `status`. One command per run. It reaches
+# secrets only through the `secret` contract, as any application does; what
+# makes it the person's is its graph's `keychain`, composed as an operator.
+[[resources]]
+requires_contract = "secret"
+access = "write"
+
+# argv, one NUL-separated record (cli_in.args_out).
+[[ports]]
+name = "args"
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 16384
+
+# Standard input (cli_in.stdin_out): a prompted value, or a file's bytes. A
+# terminal gives keys as they are typed, unechoed.
+[[ports]]
+name = "stdin"
+index = 1
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 4096
+
+# stdout -> cli_out.bytes_in: what was asked for, and nothing else.
+[[ports]]
+name = "stdout"
+direction = "output"
+content_type = "TextPlain"
+buffer_size = 16384
+
+# exit code [i32 LE] -> cli_out.exit_in.
+[[ports]]
+name = "exit"
+index = 1
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 16
+
+# stderr -> cli_out.err_in: prompts and refusals.
+[[ports]]
+name = "stderr"
+index = 2
+direction = "output"
+content_type = "TextPlain"
+buffer_size = 4096
+
+[observability]
+exempt = "run-to-completion CLI applet; no steady-state throughput to observe"

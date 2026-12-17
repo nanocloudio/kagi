@@ -1,0 +1,25 @@
+version = "0.1.0"
+timer_class = "wall_clock"
+type = "Transformer"
+entry = "mod.rs"
+edition = "2021"
+hardware_targets = ["bcm2712", "linux"]
+
+# Named secrets for the application its graph is. Items are sealed under a key
+# derived from the platform's root for this module type, so every graph of one
+# user opens the same items and no other module type does; the derived key is
+# kept in the graph's `key_vault`.
+provides = ["secret"]
+provider_contracts = ["secret"]
+grants = ["seal_key"]
+
+[[resources]]
+requires_contract = "key_vault"
+access = "write"
+
+[[resources]]
+requires_contract = "fs"
+access = "write"
+
+[observability]
+exempt = "a secret provider called a few times per login or per command: each refusal and each item that does not open is a `[keychain]` log line, and neither a value nor an item's name is ever logged"

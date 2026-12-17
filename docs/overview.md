@@ -43,6 +43,8 @@ door; this page indexes the doc set.
 ## Guides
 
 - [guides/running.md](guides/running.md) — bring-up and smoke checks.
+- [guides/secrets.md](guides/secrets.md) — the `kagi` command, and secrets
+  for an application.
 - [guides/authenticators.md](guides/authenticators.md) — factors, assurance
   levels, step-up, and the device set.
 - [guides/oidc.md](guides/oidc.md) — the authorization-code flow: what

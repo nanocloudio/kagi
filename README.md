@@ -14,7 +14,7 @@ Verification needs a published key set, a pinned CA certificate, or a
 is why the same core runs in a server issuer, inside a position-
 independent module on a Pi, and in a browser.
 
-Kagi holds roots, not other people's secrets: an issuing CA key, a
+The issuer holds roots, not other people's secrets: an issuing CA key, a
 key-encryption key, a signing key. It has no user database. Tenant and
 device identifiers are derived, not stored:
 
@@ -124,6 +124,11 @@ CA deployment.
   sealed records with id- and version-bound additional data, key-epoch
   rotation on a control port, and a request/reply wire protocol. Builds
   for `bcm2712` and `wasm`; the browser build runs memory-only.
+- **keychain** — named secrets for the applications a person runs, behind
+  Fluxor's `secret` contract: one sealed file each, under a key derived from
+  the platform's root. `kagi_cli` is the `kagi` command over it, and the
+  `kagi_secrets` stack gives it to an application with nothing to configure.
+  See [docs/guides/secrets.md](docs/guides/secrets.md).
 - **e2ee_credential_endpoint** — binds a device's messaging keys to its
   enrolled identity. Conclave verifies what this signs.
 - **keypackage_endpoint** — publish and one-time-claim key packages, so a

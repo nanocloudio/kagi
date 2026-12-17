@@ -131,7 +131,9 @@ part it tests."""
 # Shadow-checkout hard-fail guard: tests/ and configs/ live in
 # .git-shadow/, so a primary-only checkout cannot run the test suite or
 # render the deployment graph templates. The guard fails CI instead.
-scripts = ["tools/ci-shadow-guard.sh", "tools/ci-docs-coherence.sh"]
+# The keychain script is not such a wrapper: it runs the installed `kagi`
+# applet and an application as a person would, one process a command.
+scripts = ["tools/ci-shadow-guard.sh", "tools/ci-docs-coherence.sh", "tools/ci-keychain-e2e.sh"]
 
 [ci.templates]
 dir = "configs"

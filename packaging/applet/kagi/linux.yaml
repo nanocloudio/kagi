@@ -1,0 +1,30 @@
+# The kagi applet: one command over the keychain, as its operator.
+target: linux
+tick_us: 100
+
+platform:
+  cli: {}
+
+modules:
+  # Holds the items' key while the command runs. Nothing in it outlives the
+  # run, so it keeps no image and seals nothing.
+  - name: key_vault
+    seal: none
+  # The same directory and the same derived key as the `kagi_secrets` stack's,
+  # so what is stored here is what applications read.
+  - name: keychain
+    dir: "${launch:user_data}/kagi"
+    operator: yes
+  - name: kagi_cli
+
+wiring:
+  - from: cli_in.args_out
+    to: kagi_cli.args
+  - from: cli_in.stdin_out
+    to: kagi_cli.stdin
+  - from: kagi_cli.stdout
+    to: cli_out.bytes_in
+  - from: kagi_cli.stderr
+    to: cli_out.err_in
+  - from: kagi_cli.exit
+    to: cli_out.exit_in
