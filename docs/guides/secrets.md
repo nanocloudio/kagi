@@ -82,6 +82,25 @@ Environment=XDG_DATA_HOME=/var/lib/mailer
 
 Its items are then kept under `/var/lib/mailer/kagi`, apart from any person's.
 
+## On a board
+
+Nobody launches a board's graph, so it names the application and the directory
+itself, and composes the volume the items are kept on:
+
+```yaml
+include:
+  - stack: kagi_secrets
+    as: secrets
+    params: { app: conclave, dir: /kagi }
+```
+
+On a Pi 5 the volume is FAT32 on the NVMe (`nvme`, then `fat32`), and the root
+key is the device key in its OTP. A board with none keeps nothing and reads
+nothing: every request is refused, and nothing is written in the clear instead.
+On FAT32 an item's name is at most 55 characters.
+
+The RP2350 is not yet supported.
+
 ## Who may read what
 
 An application owns every item under its package's name: `conclave` reads and
