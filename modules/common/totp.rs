@@ -1,9 +1,10 @@
 //! HOTP (RFC 4226) and TOTP (RFC 6238) — the authenticator-app factor.
 //!
 //! Pure `no_std` fragment; the HMAC primitive is injected by the consumer
-//! (PIC modules: the fluxor SDK's `crypto/hmac.rs`; the host suites: the
-//! `hmac`/`sha1`/`sha2` crates). The algorithm itself is deterministic
-//! integer arithmetic, so both agree byte for byte on every code.
+//! (PIC modules: the fluxor SDK's `crypto/hmac_sha1.rs` and `crypto/hmac.rs`;
+//! the host suites: the `hmac`/`sha1`/`sha2` crates). The algorithm itself is
+//! deterministic integer arithmetic, so both agree byte for byte on every
+//! code.
 //!
 //! Two independent pieces live here:
 //!
@@ -18,8 +19,9 @@
 //! The shared secret is never held here: the caller unseals it from a
 //! `secret_record` envelope, passes the bytes in, and drops them.
 
-/// Largest HMAC output the fragment buffers (SHA-512 would be 64; kagi mints
-/// SHA-1/SHA-256 only, but the buffer costs nothing).
+/// Largest HMAC output the fragment buffers (SHA-512 would be 64; kagi
+/// registers [`TotpAlg`]'s SHA-1 and SHA-256 only, but the buffer costs
+/// nothing).
 pub const MAX_MAC: usize = 64;
 
 /// Longest shared secret accepted. RFC 4226 recommends 160 bits; 64 bytes
@@ -39,6 +41,51 @@ pub const DEFAULT_PERIOD: u64 = 30;
 /// the function pointer, so a caller wiring `HMAC-SHA1` and one wiring
 /// `HMAC-SHA256` use the same fragment code.
 pub type HmacFn = fn(&[u8], &[u8], &mut [u8]) -> usize;
+
+/// The HMAC an authenticator computes its codes with.
+///
+/// The device record names it under `totp_algorithm`, and a registration may
+/// ask for one under `algorithm`. Either one absent means SHA-256: records
+/// written before the claim existed were all SHA-256, the only profile kagi
+/// registered then, and a client that names nothing gets what it always got.
+/// SHA-1 is RFC 6238's default and the only one many authenticator apps
+/// compute. A name that is neither is refused, never guessed at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TotpAlg {
+    Sha1,
+    Sha256,
+}
+
+impl TotpAlg {
+    /// The algorithm a claim names, absent meaning SHA-256. `None` for a
+    /// name that is neither.
+    pub fn from_claim(claim: Option<&[u8]>) -> Option<Self> {
+        match claim {
+            None | Some(b"SHA256") => Some(Self::Sha256),
+            Some(b"SHA1") => Some(Self::Sha1),
+            Some(_) => None,
+        }
+    }
+
+    /// The name the record, the registration answer and the otpauth URI's
+    /// `algorithm=` parameter all use.
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Sha1 => b"SHA1",
+            Self::Sha256 => b"SHA256",
+        }
+    }
+
+    /// Secret bytes to draw: one digest's worth. A shorter secret caps the
+    /// construction's strength below the digest; a longer one gains nothing.
+    /// For SHA-1 this is RFC 4226's recommended 160 bits.
+    pub const fn secret_bytes(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TotpError {

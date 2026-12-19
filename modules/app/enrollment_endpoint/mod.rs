@@ -352,6 +352,8 @@ struct Pending {
     totp_code_len: u8,
     /// True while confirming an authenticator, false while registering one.
     totp_confirming: bool,
+    /// The HMAC the authenticator being registered computes with.
+    totp_alg: totp::TotpAlg,
 }
 
 /// Writing the transaction `/start` created.
@@ -384,6 +386,7 @@ impl Pending {
             totp_code: [0; totp::MAX_DIGITS as usize],
             totp_code_len: 0,
             totp_confirming: false,
+            totp_alg: totp::TotpAlg::Sha256,
             caller_corr: 0,
             auth_exp: 0,
             id: ExchangeId::NONE,
@@ -869,22 +872,20 @@ enum Refusal {
 
 // ── TOTP profile ────────────────────────────────────────────────────────
 //
-// HMAC-SHA256, not the SHA-1 of RFC 6238's examples. RFC 6238 §1.2 admits
-// SHA-256 and SHA-512, and the SDK's MAC surface offers SHA-256 and SHA-384:
-// serving this one caller would mean adding an arm to a construction eleven
-// modules share, for no security kagi gains — HMAC-SHA1 is not broken, it is
-// simply not what anything else here computes.
+// HMAC-SHA256 unless the registration asks for SHA-1 ([`totp::TotpAlg`]).
+// SHA-1 is RFC 6238's default and all that many authenticator apps compute;
+// HMAC-SHA1 is not broken, and the SDK's `crypto::hmac_sha1` serves it. The
+// device record keeps which one, so an authenticator registered under either
+// verifies under the same one for as long as it exists.
 //
-// The `algorithm=SHA256` parameter is how the otpauth URI says so. An
-// authenticator that ignores it computes SHA-1 codes, which fail at
-// confirmation — in front of the person who just scanned it, rather than
-// silently at the first mint that needed a second factor.
+// The `algorithm` the registration answers with is how the otpauth URI says
+// so. An authenticator that ignores it computes SHA-1 codes, which fail a
+// SHA-256 registration at confirmation — in front of the person who just
+// scanned it, rather than silently at the first mint that needed a second
+// factor.
 
-/// Bytes of secret drawn per authenticator.
-///
-/// 32, matching the HMAC's block-relevant digest size: a secret shorter than
-/// the digest is the ceiling on the construction's strength, and one longer
-/// is hashed down to it by HMAC anyway.
+/// Most bytes of secret drawn per authenticator: SHA-256's digest, the
+/// larger of [`totp::TotpAlg::secret_bytes`].
 const TOTP_SECRET_BYTES: usize = 32;
 /// Digits in a code. Six is what every authenticator shows.
 const TOTP_DIGITS: u8 = 6;
@@ -1503,11 +1504,28 @@ struct Authenticated {
 /// less.
 const PROOF_WINDOW_SECS: u64 = 300;
 
-/// HMAC-SHA256 in the shape the TOTP fragment takes.
+/// The MAC the TOTP fragment takes for `alg`.
 ///
 /// The fragment is algorithm-agnostic by design — it takes the MAC as a
-/// function — which is what lets one implementation serve the RFC's SHA-1
-/// vectors in the host suite and this profile's SHA-256 on target.
+/// function — so the record's `totp_algorithm` picks it here and nowhere
+/// else.
+fn totp_hmac(alg: totp::TotpAlg) -> totp::HmacFn {
+    match alg {
+        totp::TotpAlg::Sha1 => hmac_sha1_into,
+        totp::TotpAlg::Sha256 => hmac_sha256_into,
+    }
+}
+
+/// HMAC-SHA1 in the shape the TOTP fragment takes.
+fn hmac_sha1_into(key: &[u8], message: &[u8], out: &mut [u8]) -> usize {
+    let mut mac = [0u8; fluxor_sdk::crypto::hmac_sha1::HMAC_SHA1_LEN];
+    fluxor_sdk::crypto::hmac_sha1::hmac_sha1_parts(key, &[message], &mut mac);
+    let n = out.len().min(mac.len());
+    out[..n].copy_from_slice(&mac[..n]);
+    n
+}
+
+/// HMAC-SHA256 in the shape the TOTP fragment takes.
 fn hmac_sha256_into(key: &[u8], message: &[u8], out: &mut [u8]) -> usize {
     let n = out.len().min(32);
     hmac(HashAlg::Sha256, key, message, &mut out[..n]);
@@ -2327,7 +2345,12 @@ unsafe fn totp_route(
             { jose::claim_str(body, b"code").map_or(0, |value| copy_into(value, &mut code)) };
         begin_totp_confirm(s, sys, id, credit, &who, &code[..code_len]);
     } else {
-        begin_totp_register(s, sys, id, credit, &who);
+        // Absent asks for what a registration always was, SHA-256.
+        let Some(alg) = totp::TotpAlg::from_claim(jose::claim_str(body, b"algorithm")) else {
+            refuse(s, sys, id, credit, Refusal::Malformed);
+            return;
+        };
+        begin_totp_register(s, sys, id, credit, &who, alg);
     }
 }
 
@@ -2356,13 +2379,15 @@ unsafe fn begin_totp_register(
     id: &ExchangeId,
     credit: u32,
     who: &Authenticated,
+    alg: totp::TotpAlg,
 ) {
     if s.out_state < 0 {
         s.enrol_state_unavailable = s.enrol_state_unavailable.saturating_add(1);
         respond(s, sys, id, credit, 503, UNAVAILABLE_BODY);
         return;
     }
-    let mut raw = [0u8; TOTP_SECRET_BYTES];
+    let mut drawn = [0u8; TOTP_SECRET_BYTES];
+    let raw = &mut drawn[..alg.secret_bytes()];
     if (sys.provider_call)(
         -1,
         abi::registry::kernel::RANDOM_FILL,
@@ -2376,7 +2401,7 @@ unsafe fn begin_totp_register(
         return;
     }
     let mut secret = [0u8; TOTP_SECRET_B32];
-    let Ok(secret_len) = totp::base32_encode(&raw, &mut secret) else {
+    let Ok(secret_len) = totp::base32_encode(raw, &mut secret) else {
         refuse(s, sys, id, credit, Refusal::NoEntropy);
         return;
     };
@@ -2386,6 +2411,7 @@ unsafe fn begin_totp_register(
     entry.id = *id;
     entry.credit = credit;
     entry.totp_confirming = false;
+    entry.totp_alg = alg;
     entry.totp_secret = secret;
     #[expect(
         clippy::cast_possible_truncation,
@@ -2401,7 +2427,7 @@ unsafe fn begin_totp_register(
 ///
 /// Registration is not adoption. A device that stored the secret wrongly, or
 /// an authenticator that ignored `algorithm=SHA256` and computed SHA-1
-/// codes, produces an authenticator that exists and cannot be used — and the
+/// codes for a SHA-256 registration, produces an authenticator that exists and cannot be used — and the
 /// first anyone would learn of it is a device locked out of the factor it
 /// was told it had. Confirmation is where that fails instead, in front of
 /// the person who just scanned it.
@@ -2543,6 +2569,7 @@ fn write_device_record(
     out: &mut [u8],
     held: &[u8],
     secret: &[u8],
+    alg: totp::TotpAlg,
     confirmed: bool,
     counter: u64,
 ) -> Option<usize> {
@@ -2594,6 +2621,8 @@ fn write_device_record(
     }
     put(out, &mut at, br#""totp_secret":""#).ok()?;
     put(out, &mut at, secret).ok()?;
+    put(out, &mut at, br#"","totp_algorithm":""#).ok()?;
+    put(out, &mut at, alg.name()).ok()?;
     // A string, not a JSON boolean: the shared reader takes string claims,
     // and a field written in a shape it cannot read is a field that always
     // reads as absent — which for a confirmation flag means an authenticator
@@ -2696,7 +2725,8 @@ unsafe fn attach_authenticator(
 ) {
     let secret = &entry.totp_secret[..usize::from(entry.totp_secret_len)];
     let mut record = [0u8; 1536];
-    let Some(len) = write_device_record(&mut record, value, secret, false, 0) else {
+    let Some(len) = write_device_record(&mut record, value, secret, entry.totp_alg, false, 0)
+    else {
         refuse(s, sys, &entry.id, entry.credit, Refusal::Malformed);
         return;
     };
@@ -2733,14 +2763,20 @@ unsafe fn confirm_against(
         respond(s, sys, &entry.id, entry.credit, 503, UNAVAILABLE_BODY);
         return;
     };
-    let Some(matched) = verify_presented_code(entry, held, value, now) else {
+    // The HMAC the authenticator was registered under. A record naming one
+    // this issuer does not compute is not an authenticator it can check.
+    let Some(alg) = totp::TotpAlg::from_claim(jose::claim_str(value, b"totp_algorithm")) else {
+        refuse(s, sys, &entry.id, entry.credit, Refusal::Malformed);
+        return;
+    };
+    let Some(matched) = verify_presented_code(entry, held, alg, value, now) else {
         s.enrol_totp_bad_code = s.enrol_totp_bad_code.saturating_add(1);
         refuse(s, sys, &entry.id, entry.credit, Refusal::BadCode);
         return;
     };
 
     let mut record = [0u8; 1536];
-    let Some(len) = write_device_record(&mut record, value, held, true, matched) else {
+    let Some(len) = write_device_record(&mut record, value, held, alg, true, matched) else {
         refuse(s, sys, &entry.id, entry.credit, Refusal::Malformed);
         return;
     };
@@ -2755,7 +2791,13 @@ unsafe fn confirm_against(
 /// Verify the presented code against the record's secret and counter.
 ///
 /// Returns the step it matched, which becomes the record's new floor.
-fn verify_presented_code(entry: &Pending, held: &[u8], record: &[u8], now: u64) -> Option<u64> {
+fn verify_presented_code(
+    entry: &Pending,
+    held: &[u8],
+    alg: totp::TotpAlg,
+    record: &[u8],
+    now: u64,
+) -> Option<u64> {
     let code = totp::parse_code(&entry.totp_code[..usize::from(entry.totp_code_len)]).ok()?;
     let mut secret = [0u8; totp::MAX_SECRET];
     let secret_len = totp::base32_decode(held, &mut secret).ok()?;
@@ -2763,7 +2805,7 @@ fn verify_presented_code(entry: &Pending, held: &[u8], record: &[u8], now: u64) 
     // the confirmation itself.
     let last = jose::claim_u64(record, b"totp_counter");
     let matched = totp::verify_totp(
-        hmac_sha256_into,
+        totp_hmac(alg),
         &secret[..secret_len],
         code,
         now,
@@ -2814,10 +2856,12 @@ unsafe fn totp_write_done(s: &mut ModuleState, sys: &SyscallTable, entry: &Pendi
     let secret = &entry.totp_secret[..usize::from(entry.totp_secret_len)];
     let ok = put(&mut body, &mut at, br#"{"secret":""#).is_ok()
         && put(&mut body, &mut at, secret).is_ok()
+        && put(&mut body, &mut at, br#"","algorithm":""#).is_ok()
+        && put(&mut body, &mut at, entry.totp_alg.name()).is_ok()
         && put(
             &mut body,
             &mut at,
-            br#"","algorithm":"SHA256","digits":6,"period":30,"confirmed":false}"#,
+            br#"","digits":6,"period":30,"confirmed":false}"#,
         )
         .is_ok();
     if ok {

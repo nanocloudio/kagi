@@ -153,8 +153,14 @@ authenticator contributes no evidence: a secret nobody has demonstrated they
 hold is not a factor, and a registration that silently did not work would
 otherwise surface as a device locked out of a factor it was told it had.
 
-The profile is **HMAC-SHA256**, which RFC 6238 §1.2 admits and the otpauth
-URI names as `algorithm=SHA256`. An authenticator that ignores that parameter
+The hash is **HMAC-SHA256** unless the registration body asks for SHA-1 with
+`{"algorithm":"SHA1"}`. SHA-1 is RFC 6238's default and the only hash many
+authenticator apps compute; a SHA-1 registration draws a 160-bit secret, one
+SHA-1 digest, where SHA-256 draws 256 bits. Any other name is refused with
+400 rather than quietly given SHA-256. The answer's `algorithm` is what the
+otpauth URI names as `algorithm=`, and the device record keeps it, so the
+authenticator is confirmed and every mint after is verified under that hash
+for as long as it exists. An authenticator that ignores `algorithm=SHA256`
 computes SHA-1 codes and fails at confirmation — in front of the person who
 just scanned it.
 

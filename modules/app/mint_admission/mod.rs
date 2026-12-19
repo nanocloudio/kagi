@@ -1292,6 +1292,11 @@ fn verify_presented_otp(entry: &Pending, record: &[u8]) -> OtpOutcome {
     let Some(held) = jose::claim_str(record, b"totp_secret") else {
         return OtpOutcome::Refused;
     };
+    // The HMAC the authenticator was registered under; absent is SHA-256,
+    // and a name this issuer does not compute is no factor it can check.
+    let Some(alg) = totp::TotpAlg::from_claim(jose::claim_str(record, b"totp_algorithm")) else {
+        return OtpOutcome::Refused;
+    };
     let Ok(code) = totp::parse_code(code_bytes) else {
         return OtpOutcome::Refused;
     };
@@ -1301,7 +1306,10 @@ fn verify_presented_otp(entry: &Pending, record: &[u8]) -> OtpOutcome {
     };
     let last = jose::claim_u64(record, b"totp_counter");
     match totp::verify_totp(
-        hmac_sha256_into,
+        match alg {
+            totp::TotpAlg::Sha1 => hmac_sha1_into,
+            totp::TotpAlg::Sha256 => hmac_sha256_into,
+        },
         &secret[..secret_len],
         code,
         entry.proved_at,
@@ -1316,6 +1324,15 @@ fn verify_presented_otp(entry: &Pending, record: &[u8]) -> OtpOutcome {
     }
 }
 
+/// HMAC-SHA1 in the shape the TOTP fragment takes.
+fn hmac_sha1_into(key: &[u8], message: &[u8], out: &mut [u8]) -> usize {
+    let mut mac = [0u8; fluxor_sdk::crypto::hmac_sha1::HMAC_SHA1_LEN];
+    fluxor_sdk::crypto::hmac_sha1::hmac_sha1_parts(key, &[message], &mut mac);
+    let n = out.len().min(mac.len());
+    out[..n].copy_from_slice(&mac[..n]);
+    n
+}
+
 /// HMAC-SHA256 in the shape the TOTP fragment takes.
 fn hmac_sha256_into(key: &[u8], message: &[u8], out: &mut [u8]) -> usize {
     let n = out.len().min(32);
@@ -1324,7 +1341,8 @@ fn hmac_sha256_into(key: &[u8], message: &[u8], out: &mut [u8]) -> usize {
 }
 
 /// The TOTP profile this issuer verifies under, matching the one
-/// `enrollment_endpoint` registers. Two copies of these numbers would be two
+/// `enrollment_endpoint` registers; the hash is the record's own
+/// (`totp_algorithm`). Two copies of these numbers would be two
 /// authenticators, one of which works.
 const TOTP_DIGITS: u8 = 6;
 const TOTP_PERIOD: u64 = 30;
