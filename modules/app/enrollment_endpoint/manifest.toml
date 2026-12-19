@@ -67,9 +67,14 @@ index = 2
 direction = "output"
 content_type = "ExchangeRequest"
 buffer_size = 16384
-max_record = 8192
+# `MAIL_RECORD_MAX`: wave's `smtp` reads one 2 KiB record at a time.
+max_record = 2048
 [ports.facts]
 binding = ["http"]
+# The HEAD carries no body (`MAIL_INLINE_BODY`): the message follows in BODY
+# records as `smtp` grants credit on `mail_in`, so this requester composes
+# with a provider that takes nothing inline.
+inline_body = 0
 
 # Operator requests for enrolment AUTHORISATIONS, from the control plane.
 #

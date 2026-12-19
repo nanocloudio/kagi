@@ -150,6 +150,10 @@ pub fn write_call(id: &ExchangeId, envelope: &[u8], out: &mut [u8]) -> Option<us
             resp_credit: ANSWER_CREDIT,
             body: envelope,
         },
+        // The envelope goes inline whole. A calling port names no
+        // `inline_body_param` and declares no `inline_body`, so the composer
+        // refuses a provider that takes less than the contract's payload.
+        x::PAYLOAD_MAX,
         out,
     )
 }
@@ -172,6 +176,7 @@ pub fn seal_call(id: &ExchangeId, len: usize, out: &mut [u8]) -> Option<usize> {
             resp_credit: ANSWER_CREDIT,
             body: &[],
         },
+        x::PAYLOAD_MAX,
         out,
     )?;
     Some(end)

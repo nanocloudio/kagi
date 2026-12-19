@@ -1,0 +1,24 @@
+version = "0.1.0"
+timer_class = "wall_clock"
+type = "Source"
+entry = "mod.rs"
+edition = "2021"
+hardware_targets = ["bcm2712", "linux"]
+
+# A rig instrument: asks the graph's keychain what it is, stores one item and
+# reads it back, and says each answer as a recurring beat on telemetry. It is
+# how a board shows what its keychain does, root key or none.
+[[resources]]
+requires_contract = "secret"
+access = "write"
+
+[[ports]]
+name = "tick_out"
+direction = "output"
+content_type = "OctetStream"
+# One byte per beat, so the scheduler sees an output; the answers travel on
+# telemetry.
+max_record = 16
+
+[observability]
+metrics = ["beats"]

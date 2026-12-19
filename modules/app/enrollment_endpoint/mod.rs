@@ -158,7 +158,17 @@ struct ModuleState {
     next_mail: u64,
     /// The one submission owed to `out_mail`, and the record it lives in.
     mail_outbox: ExchangeOutbox,
-    mail_buf: [u8; x::RECORD_MAX],
+    mail_buf: [u8; MAIL_RECORD_MAX],
+    /// The submission whose body is still owed to `smtp`. Its port takes no
+    /// body inline (`inline_body` 0), so the HEAD goes with MORE and the
+    /// message follows in BODY records as the provider grants credit.
+    mail_id: x::ExchangeId,
+    mail_body: [u8; MAIL_BODY_MAX],
+    mail_body_len: u16,
+    mail_body_sent: u16,
+    mail_credit: u32,
+    /// 1 while `mail_id` has body bytes not yet sent.
+    mail_open: u8,
 
     /// The envelope sender enrolment mail is submitted from.
     mail_from: [u8; MAX_FIELD],
@@ -592,11 +602,22 @@ const MAIL_FROM: &[u8] = b"mail-from";
 /// Response credit granted with a submission: room for the relay's whole
 /// result, its text included.
 const MAIL_RESULT_CREDIT: u32 = 4096;
+/// The most of the message `submit_mail` builds: headers, the code, CRLF.
+const MAIL_BODY_MAX: usize = 512;
+/// What `mail_out` puts inline in a HEAD: nothing. wave's `smtp` takes no body
+/// inline and the composer refuses a requester that would send one, so the
+/// port declares this figure as its `inline_body` fact and keeps to it.
+pub const MAIL_INLINE_BODY: usize = 0;
+/// The longest record `mail_out` writes, its `max_record`: wave's `smtp`
+/// accepts no more, and the composer refuses a producer declaring past it.
+pub const MAIL_RECORD_MAX: usize = 2048;
 
 /// Submit the enrolment mail carrying `code` to `to`.
 ///
 /// One exchange with wave's `smtp`: `POST`, the recipient as the target, the
-/// envelope sender in a `mail-from` header, the message as the body.
+/// envelope sender in a `mail-from` header, the message as the body. The HEAD
+/// goes with MORE and no body; `send_mail_body` sends the message as the
+/// provider's credit arrives on `mail_in`.
 ///
 /// Fire-and-forget by design: the connector is a lockstep, single-submission
 /// machine, and blocking `/start` on a delivery round trip would serialise
@@ -609,32 +630,35 @@ const MAIL_RESULT_CREDIT: u32 = 4096;
 unsafe fn submit_mail(s: &mut ModuleState, sys: &SyscallTable, to: &[u8], code: &[u8]) {
     // A submission still held is one the relay has not taken: a second would
     // overwrite it, so this one is counted as failed instead.
-    if s.out_mail < 0 || !s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf) {
+    // The body waits on the provider's credit, which comes back on
+    // `mail_in`: without that port it could never be sent. A submission
+    // whose body is still owed holds the one body buffer.
+    if s.out_mail < 0
+        || s.in_mail < 0
+        || s.mail_open != 0
+        || !s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf)
+    {
         s.enrol_mail_failed = s.enrol_mail_failed.saturating_add(1);
         return;
     }
-    let mut body = [0u8; 512];
+    let body = &mut s.mail_body;
     let mut at = 0usize;
     let put_str = |buf: &mut [u8], at: &mut usize, text: &[u8]| {
         let end = (*at + text.len()).min(buf.len());
         buf[*at..end].copy_from_slice(&text[..end - *at]);
         *at = end;
     };
-    put_str(&mut body, &mut at, b"From: ");
+    put_str(body, &mut at, b"From: ");
+    put_str(body, &mut at, &s.mail_from[..usize::from(s.mail_from_len)]);
+    put_str(body, &mut at, b"\r\nTo: ");
+    put_str(body, &mut at, to);
     put_str(
-        &mut body,
-        &mut at,
-        &s.mail_from[..usize::from(s.mail_from_len)],
-    );
-    put_str(&mut body, &mut at, b"\r\nTo: ");
-    put_str(&mut body, &mut at, to);
-    put_str(
-        &mut body,
+        body,
         &mut at,
         b"\r\nSubject: Your enrolment code\r\nContent-Type: text/plain\r\n\r\nEnrolment code: ",
     );
-    put_str(&mut body, &mut at, code);
-    put_str(&mut body, &mut at, b"\r\n");
+    put_str(body, &mut at, code);
+    put_str(body, &mut at, b"\r\n");
 
     let mut meta = [0u8; x::meta_field_len(MAIL_FROM.len(), MAX_FIELD)];
     let mut w = x::MetaWriter::new(&mut meta);
@@ -648,19 +672,24 @@ unsafe fn submit_mail(s: &mut ModuleState, sys: &SyscallTable, to: &[u8], code: 
     s.next_mail = s.next_mail.wrapping_add(1);
     let head = x::RequestHead {
         id,
-        flags: 0,
+        flags: x::flag::MORE,
         op: x::op::CALL,
         verb: http::method::POST,
         target: to,
         meta: &meta[..meta_len],
         peer: &[],
         resp_credit: MAIL_RESULT_CREDIT,
-        body: &body[..at],
+        body: &[],
     };
-    let Some(n) = x::write_request_head::<Http>(&head, &mut s.mail_buf) else {
+    let Some(n) = x::write_request_head::<Http>(&head, MAIL_INLINE_BODY, &mut s.mail_buf) else {
         s.enrol_mail_failed = s.enrol_mail_failed.saturating_add(1);
         return;
     };
+    s.mail_id = id;
+    s.mail_body_len = at as u16;
+    s.mail_body_sent = 0;
+    s.mail_credit = 0;
+    s.mail_open = 1;
     // Placed now or held for the next step: either way it is submitted.
     s.mail_outbox.send(sys, s.out_mail, &s.mail_buf, n);
     s.enrol_mail_submitted = s.enrol_mail_submitted.saturating_add(1);
@@ -690,14 +719,30 @@ unsafe fn drain_mail(s: &mut ModuleState, sys: &SyscallTable) {
             break;
         }
         let accepted = match x::parse_response::<Http>(&buf[..n as usize]) {
+            Ok(x::Record::Credit { id, bytes }) => {
+                if s.mail_open != 0 && id == s.mail_id {
+                    s.mail_credit = s.mail_credit.saturating_add(bytes);
+                    send_mail_body(s, sys);
+                }
+                continue;
+            }
             Ok(x::Record::Head(head)) => {
+                // An answer ends the request direction too: a refusal comes
+                // before any credit, and its body is never owed.
+                if head.id == s.mail_id {
+                    s.mail_open = 0;
+                }
                 head.outcome == x::outcome::OK
                     && smtp_wire::parse_smtp_result(head.body)
                         .is_some_and(|r| r.outcome == smtp_wire::SMTP_OUT_ACCEPTED)
             }
-            Ok(x::Record::Abort { .. }) => false,
-            // A LINK change, a credit grant or a continuation: nothing to
-            // count.
+            Ok(x::Record::Abort { id, .. }) => {
+                if id == s.mail_id {
+                    s.mail_open = 0;
+                }
+                false
+            }
+            // A LINK change or a continuation: nothing to count.
             _ => continue,
         };
         if !accepted {
@@ -706,6 +751,38 @@ unsafe fn drain_mail(s: &mut ModuleState, sys: &SyscallTable) {
             // result does not carry, and an expiry is the same outcome a few
             // minutes later.
             s.enrol_mail_failed = s.enrol_mail_failed.saturating_add(1);
+        }
+    }
+}
+
+/// Send as much of the owed mail body as the provider's credit covers, one
+/// BODY record at a time through the outbox, the last without MORE.
+///
+/// # Safety
+///
+/// As `drain_key`.
+unsafe fn send_mail_body(s: &mut ModuleState, sys: &SyscallTable) {
+    while s.mail_open != 0 && s.mail_credit != 0 {
+        if !s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf) {
+            return;
+        }
+        let (sent, len) = (usize::from(s.mail_body_sent), usize::from(s.mail_body_len));
+        let take = (len - sent)
+            .min(s.mail_credit as usize)
+            .min(MAIL_RECORD_MAX - x::HDR);
+        let last = sent + take == len;
+        let flags = if last { 0 } else { x::flag::MORE };
+        let data = &s.mail_body[sent..sent + take];
+        let Some(n) = x::write_body(&s.mail_id, flags, data, &mut s.mail_buf) else {
+            s.mail_open = 0;
+            s.enrol_mail_failed = s.enrol_mail_failed.saturating_add(1);
+            return;
+        };
+        s.mail_outbox.send(sys, s.out_mail, &s.mail_buf, n);
+        s.mail_body_sent = (sent + take) as u16;
+        s.mail_credit -= take as u32;
+        if last {
+            s.mail_open = 0;
         }
     }
 }
