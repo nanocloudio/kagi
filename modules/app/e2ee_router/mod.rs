@@ -183,7 +183,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::Continue;
             }
         }
-        forward_answers(s, sys);
+        let mut worked = forward_answers(s, sys);
 
         for _ in 0..MAX_REQS_PER_STEP {
             // Whatever is held goes first, and nothing new is read until it
@@ -201,7 +201,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if n < x::HDR as i32 {
                 break;
             }
+            worked = true;
             route(s, sys, n as usize);
+        }
+        // A budget's worth was moved: what is left goes in the next pass.
+        if worked {
+            dev_wake_self(sys);
         }
         StepReturn::Continue
     }
@@ -217,14 +222,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// same reason the request side holds: a record taken off a lane and then lost
 /// to a full output is an exchange answered with silence.
 ///
+/// True when it read an answer: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live `SyscallTable`.
-unsafe fn forward_answers(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn forward_answers(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    let mut read = false;
     for _ in 0..MAX_REQS_PER_STEP {
         if s.answer_len > 0 {
             if (sys.channel_write)(s.out_response, s.answer.as_ptr(), s.answer_len) <= 0 {
-                return;
+                return read;
             }
             s.answer_len = 0;
             s.answers_forwarded = s.answers_forwarded.saturating_add(1);
@@ -240,15 +248,17 @@ unsafe fn forward_answers(s: &mut ModuleState, sys: &SyscallTable) {
             }
         }
         let Some((lane, chan)) = found else {
-            return;
+            return read;
         };
         s.answer_lane = (lane + 1) % ANSWER_LANES;
         let n = (sys.channel_read)(chan, s.answer.as_mut_ptr(), BUF_LEN);
+        read = true;
         if n < x::HDR as i32 {
-            return;
+            return read;
         }
         s.answer_len = n as usize;
     }
+    read
 }
 
 /// Forward one request to whichever endpoint owns its path.

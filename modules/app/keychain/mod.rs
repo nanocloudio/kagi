@@ -42,6 +42,12 @@
 //! job that stops where it was and goes on when its caller asks again with
 //! the same request. There is one at a time: another caller is answered
 //! `BUSY`, until the job's caller is gone or has not asked for a second.
+//!
+//! Every caller answered "later" waits on the keychain. The keychain in turn
+//! waits on the provider that answered it "later", and is stepped when that
+//! provider can go on: its step then lets its own callers ask again. A caller
+//! answered `BUSY` is also let ask again once the job's caller has been
+//! silent for [`IDLE_MS`].
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -814,7 +820,13 @@ fn dispatch(s: &mut State, op: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
         // Another's job is let finish; this caller's own last request, or
         // one nobody is asking for, gives way.
         let theirs = s.job.who != who;
-        if theirs && live(s, &s.job.who) && now.wrapping_sub(s.job.asked_ms) < IDLE_MS {
+        let idle = now.wrapping_sub(s.job.asked_ms);
+        if theirs && live(s, &s.job.who) && idle < IDLE_MS {
+            // Stepped when the job's caller has been silent for IDLE_MS, to
+            // let this caller ask again.
+            let us = (IDLE_MS - idle).saturating_mul(1000);
+            // SAFETY: the kernel's table.
+            unsafe { dev_wake_in(s.sys(), u32::try_from(us).unwrap_or(u32::MAX)) };
             return answer::BUSY;
         }
         // Its name is not kept: a file it was writing stays, as one no
@@ -983,10 +995,21 @@ pub unsafe extern "C" fn module_new(
     0
 }
 
-/// A provider is called, never stepped for work.
+/// A provider is called, never stepped for work. It is stepped when a
+/// provider it waits on can go on, or a `BUSY` caller's wait is over: either
+/// way its own callers may now ask again.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
-pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
+pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+    if state.is_null() {
+        return StepReturn::Continue;
+    }
+    // SAFETY: this module's own state, which `module_new` initialised.
+    let s = unsafe { &*state.cast::<State>() };
+    if !s.syscalls.is_null() {
+        // SAFETY: the kernel's table.
+        unsafe { dev_notify_waiters(s.sys()) };
+    }
     StepReturn::Continue
 }
 

@@ -11,9 +11,9 @@
 //! key answers `root=0` and refuses both with `NO_DEVICE` (-19).
 //!
 //! A request the provider answers "later" (`RETRY`, `BUSY`, `IN_PROGRESS`) is
-//! asked again, the same way, on the next step, as the contract says. The
-//! line is a beat, every two seconds, not one line at start: a one-shot line
-//! does not survive the UDP telemetry attach.
+//! asked again, the same way, when the provider steps the probe again, as
+//! the contract says. The line is a beat, every two seconds, not one line at
+//! start: a one-shot line does not survive the UDP telemetry attach.
 
 #![no_std]
 
@@ -211,18 +211,31 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *state.cast::<State>();
         let sys = &*s.syscalls;
         if s.at == RESTING {
-            if dev_micros(sys) < s.next_us {
+            let now = dev_micros(sys);
+            if now < s.next_us {
+                rest(sys, s.next_us - now);
                 return StepReturn::Continue;
             }
             s.at = DESCRIBE;
         }
-        if step_round(s, sys) {
+        // Each request as soon as the last has its answer; one the provider
+        // answers "later" waits for the provider to step the probe again.
+        while s.at < RESTING && step_round(s, sys) {
             s.at += 1;
-            if s.at == RESTING {
-                beat(s, sys);
-                s.next_us = dev_micros(sys) + EVERY_US;
-            }
+        }
+        if s.at == RESTING {
+            beat(s, sys);
+            s.next_us = dev_micros(sys) + EVERY_US;
+            rest(sys, EVERY_US);
         }
     }
     StepReturn::Continue
+}
+
+/// Wake the probe `us` from now, for the next round.
+///
+/// # Safety
+/// A valid syscall table.
+unsafe fn rest(sys: &SyscallTable, us: u64) {
+    dev_wake_in(sys, u32::try_from(us).unwrap_or(u32::MAX));
 }

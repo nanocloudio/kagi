@@ -144,6 +144,17 @@ impl Table {
         Some((slot.id, slot.credit))
     }
 
+    /// When [`Self::expire`] next releases a request, given the same
+    /// `timeout_ms`: `None` while none is in flight.
+    #[must_use]
+    pub fn next_expiry_ms(&self, timeout_ms: u64) -> Option<u64> {
+        self.slots
+            .iter()
+            .filter(|s| s.used)
+            .map(|s| s.at_ms.saturating_add(timeout_ms).saturating_add(1))
+            .min()
+    }
+
     pub fn in_flight(&self) -> usize {
         self.slots.iter().filter(|s| s.used).count()
     }

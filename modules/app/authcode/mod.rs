@@ -136,6 +136,9 @@ enum Flow {
     XchgConsume,
     /// exchange: awaiting the access-token mint.
     XchgMintAt,
+    /// exchange: the access token is held and the ID-token mint is owed,
+    /// waiting for the mint port to clear; [`send_owed`] places it.
+    XchgMintIdOwed,
     /// exchange: awaiting the ID-token mint.
     XchgMintId,
 }
@@ -258,6 +261,10 @@ struct ModuleState {
     outbox: ExchangeOutbox,
     /// The one mint call owed to `mint_out`.
     mint_outbox: ExchangeOutbox,
+    /// The answer a record either port can never carry was refused with; 0
+    /// when none was. Nothing more is sent once it is set, and the step fails
+    /// with it.
+    refused: i32,
     /// The record being read.
     buf: [u8; x::RECORD_MAX],
     /// The record being written to `response_out`.
@@ -360,6 +367,7 @@ pub extern "C" fn module_new(
         s.requests = Collector::new();
         s.outbox = ExchangeOutbox::new();
         s.mint_outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.keyset = verify_keyset::Keyset::new();
         s.replay = dpop::ReplayWindow::new();
         s.pending = [Pending::zero(); MAX_IN_FLIGHT];
@@ -401,13 +409,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // What is owed goes out first. Each drain below then reads only what
         // it has room to answer for — see [`answers_clear`] for why that is
         // per drain, and never one gate for the whole step.
-        let _ = clear(s, sys);
+        // Flush what is held; owed ID-token mints follow once both are clear.
+        if clear(s, sys) {
+            send_owed(s, sys);
+        }
         if s.mint_down {
             fail_open_mints(s, sys);
         }
         worked |= drain_state(s, sys);
         worked |= drain_mint(s, sys);
         worked |= drain_requests(s, sys);
+        // A record a port can never carry: holding it would wait for a drain
+        // that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
         if worked {
             StepReturn::Burst
         } else {
@@ -444,8 +460,14 @@ fn free_slot(s: &ModuleState) -> Option<usize> {
 /// # Safety
 /// As `drain_keys`.
 unsafe fn clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let answers = s.outbox.flush(sys, s.out_replies, &s.out);
-    let calls = s.mint_outbox.flush(sys, s.out_mint, &s.mint_buf);
+    let answers = placed(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out);
+    let calls = placed(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+    );
     answers && calls
 }
 
@@ -461,7 +483,56 @@ unsafe fn clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// the call had gone. Each waits on the next, and the path stays wedged for
 /// as long as the graph runs.
 unsafe fn answers_clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    s.outbox.flush(sys, s.out_replies, &s.out)
+    placed(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out)
+}
+
+/// Place what `outbox` holds on `chan`: true when it is clear. A held record
+/// that can never land is recorded in `refused`; once one is, nothing reads
+/// as clear, so nothing is written behind it.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table and `buf` still holds the staged record.
+unsafe fn placed(
+    refused: &mut i32,
+    outbox: &mut ExchangeOutbox,
+    sys: &SyscallTable,
+    chan: i32,
+    buf: &[u8],
+) -> bool {
+    if *refused != 0 {
+        return false;
+    }
+    match outbox.flush(sys, chan, buf) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            *refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte record staged in `buf` on `chan`: placed now, or held
+/// for [`placed`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// As [`placed`].
+unsafe fn offer(
+    refused: &mut i32,
+    outbox: &mut ExchangeOutbox,
+    sys: &SyscallTable,
+    chan: i32,
+    buf: &[u8],
+    n: usize,
+) {
+    if *refused != 0 {
+        return;
+    }
+    if let Err(rc) = outbox.send(sys, chan, buf, n) {
+        *refused = rc;
+    }
 }
 
 /// Answer `id` with the envelope `encode` writes. An answer that does not
@@ -481,7 +552,7 @@ unsafe fn answer(
         return false;
     };
     if let Some(n) = typed_exchange::seal_answer(id, len, &mut s.out) {
-        s.outbox.send(sys, s.out_replies, &s.out, n);
+        offer(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out, n);
     }
     true
 }
@@ -492,7 +563,7 @@ unsafe fn answer(
 /// As `drain_keys`.
 unsafe fn answer_status(s: &mut ModuleState, sys: &SyscallTable, id: &ExchangeId, status: u16) {
     if let Some(n) = typed_exchange::write_status(id, status, &mut s.out) {
-        s.outbox.send(sys, s.out_replies, &s.out, n);
+        offer(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out, n);
     }
 }
 
@@ -551,7 +622,14 @@ unsafe fn drain_requests(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         };
         if let Some((id, bytes)) = s.requests.take_grant() {
             if let Some(len) = x::write_credit(&id, bytes, &mut s.out) {
-                s.outbox.send(sys, s.out_replies, &s.out, len);
+                offer(
+                    &mut s.refused,
+                    &mut s.outbox,
+                    sys,
+                    s.out_replies,
+                    &s.out,
+                    len,
+                );
             }
         }
         if let Some((id, why)) = s.requests.take_refusal() {
@@ -1018,7 +1096,7 @@ unsafe fn drain_state(s: &mut ModuleState, sys: &SyscallTable) -> bool {
             Flow::XchgDevice => xchg_on_device(s, sys, index, &e, &rep),
             Flow::XchgConsume => xchg_on_consume(s, sys, index, &e, &rep),
             // Mint stages are answered on in_mint, not here.
-            Flow::XchgMintAt | Flow::XchgMintId => {}
+            Flow::XchgMintAt | Flow::XchgMintIdOwed | Flow::XchgMintId => {}
         }
     }
     worked
@@ -1451,7 +1529,14 @@ unsafe fn emit_mint(
     let len = typed_exchange::write_call(&mint, &envelope[..n], &mut s.mint_buf)?;
     // Placed now or held for the next step: either way the call is owed and
     // the stage waits on its answer.
-    s.mint_outbox.send(sys, s.out_mint, &s.mint_buf, len);
+    offer(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+        len,
+    );
     Some(mint)
 }
 
@@ -1471,7 +1556,12 @@ fn awaiting(s: &ModuleState, id: &ExchangeId) -> Option<usize> {
 unsafe fn fail_open_mints(s: &mut ModuleState, sys: &SyscallTable) {
     for index in 0..MAX_IN_FLIGHT {
         let e = s.pending[index];
-        if !e.live || !matches!(e.flow, Flow::XchgMintAt | Flow::XchgMintId) {
+        if !e.live
+            || !matches!(
+                e.flow,
+                Flow::XchgMintAt | Flow::XchgMintIdOwed | Flow::XchgMintId
+            )
+        {
             continue;
         }
         // Gated on the answers alone: a mint call held for a mint that is
@@ -1482,6 +1572,75 @@ unsafe fn fail_open_mints(s: &mut ModuleState, sys: &SyscallTable) {
         s.pending[index] = Pending::zero();
         refuse_xchg(s, sys, &e.caller, auth_wire::authz_err::MINT_FAILED);
     }
+}
+
+/// Place the ID-token mint every exchange stage is owed, one at a time while
+/// both outboxes are clear: a call that cannot be made is answered to the
+/// caller, so the answers must have room too. Whatever stays owed waits on a
+/// held record, and that record's drain wakes this module to send it.
+///
+/// # Safety
+/// As `drain_keys`.
+unsafe fn send_owed(s: &mut ModuleState, sys: &SyscallTable) {
+    // A mint that is down fails the owed stages instead (`fail_open_mints`).
+    if s.mint_down {
+        return;
+    }
+    for index in 0..MAX_IN_FLIGHT {
+        let e = s.pending[index];
+        if !e.live || !matches!(e.flow, Flow::XchgMintIdOwed) {
+            continue;
+        }
+        if !clear(s, sys) {
+            return;
+        }
+        emit_id_mint(s, sys, index, &e);
+    }
+}
+
+/// Mint the ID token for the exchange stage at `index`: aud = client_id,
+/// profile ID_TOKEN, with nonce + auth_time as claims (omitted when absent,
+/// per OIDC).
+///
+/// # Safety
+/// As `drain_keys`, with the mint outbox clear.
+unsafe fn emit_id_mint(s: &mut ModuleState, sys: &SyscallTable, index: usize, e: &Pending) {
+    let mut extra = [auth_wire::MintClaim {
+        key: b"",
+        value: auth_wire::MintClaimValue::Bool(false),
+    }; 2];
+    let mut ex = 0usize;
+    if e.nonce_len > 0 {
+        extra[ex] = auth_wire::MintClaim {
+            key: b"nonce",
+            value: auth_wire::MintClaimValue::Str(&e.nonce[..usize::from(e.nonce_len)]),
+        };
+        ex += 1;
+    }
+    if e.auth_time > 0 {
+        extra[ex] = auth_wire::MintClaim {
+            key: b"auth_time",
+            value: auth_wire::MintClaimValue::U64(e.auth_time),
+        };
+        ex += 1;
+    }
+    let spec = MintSpec {
+        profile: auth_wire::suite::profile::ID_TOKEN,
+        aud: &e.client_id[..usize::from(e.client_id_len)], // aud = client
+        scope: b"",                                        // ID token carries no scope
+        ttl: s.id_ttl_seconds,
+        sub: &e.sub[..usize::from(e.sub_len)],
+        jkt: None, // ID token is not sender-constrained
+        extra: &extra[..ex],
+    };
+    let Some(mint) = emit_mint(s, sys, &spec) else {
+        s.pending[index] = Pending::zero();
+        refuse_xchg(s, sys, &e.caller, auth_wire::authz_err::MINT_FAILED);
+        return;
+    };
+    let stage = &mut s.pending[index];
+    stage.mint = mint;
+    stage.flow = Flow::XchgMintId;
 }
 
 /// A token mint answered. Two stages: the access token, then the ID token.
@@ -1550,8 +1709,7 @@ unsafe fn drain_mint(s: &mut ModuleState, sys: &SyscallTable) -> bool {
                 // Hold the access token, then mint the ID token: aud=client_id,
                 // profile ID_TOKEN, with nonce + auth_time as claims (omitted
                 // when absent, per OIDC).
-                let mut ne = e;
-                if token.len() > ne.access_token.len() {
+                if token.len() > e.access_token.len() {
                     // Truncating here would hand the client a token-shaped
                     // string that verifies as nothing. The mint produced
                     // something this module cannot carry: a 5xx.
@@ -1559,53 +1717,21 @@ unsafe fn drain_mint(s: &mut ModuleState, sys: &SyscallTable) -> bool {
                     refuse_xchg(s, sys, &e.caller, auth_wire::authz_err::MINT_FAILED);
                     continue;
                 }
+                // Hold the access token; the ID-token mint is owed from here.
+                // The mint port may still hold another stage's call, so the
+                // call leaves when it is clear, never on top of it.
                 let n = token.len();
-                ne.access_token[..n].copy_from_slice(token);
+                let stage = &mut s.pending[index];
+                stage.access_token[..n].copy_from_slice(token);
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "n bounded by access_token.len() (4096)"
                 )]
                 {
-                    ne.access_len = n as u16;
+                    stage.access_len = n as u16;
                 }
-                let mut extra = [auth_wire::MintClaim {
-                    key: b"",
-                    value: auth_wire::MintClaimValue::Bool(false),
-                }; 2];
-                let mut ex = 0usize;
-                if ne.nonce_len > 0 {
-                    extra[ex] = auth_wire::MintClaim {
-                        key: b"nonce",
-                        value: auth_wire::MintClaimValue::Str(
-                            &ne.nonce[..usize::from(ne.nonce_len)],
-                        ),
-                    };
-                    ex += 1;
-                }
-                if ne.auth_time > 0 {
-                    extra[ex] = auth_wire::MintClaim {
-                        key: b"auth_time",
-                        value: auth_wire::MintClaimValue::U64(ne.auth_time),
-                    };
-                    ex += 1;
-                }
-                let spec = MintSpec {
-                    profile: auth_wire::suite::profile::ID_TOKEN,
-                    aud: &ne.client_id[..usize::from(ne.client_id_len)], // aud = client
-                    scope: b"", // ID token carries no scope
-                    ttl: s.id_ttl_seconds,
-                    sub: &ne.sub[..usize::from(ne.sub_len)],
-                    jkt: None, // ID token is not sender-constrained
-                    extra: &extra[..ex],
-                };
-                let Some(mint) = emit_mint(s, sys, &spec) else {
-                    s.pending[index] = Pending::zero();
-                    refuse_xchg(s, sys, &e.caller, auth_wire::authz_err::MINT_FAILED);
-                    continue;
-                };
-                ne.mint = mint;
-                ne.flow = Flow::XchgMintId;
-                s.pending[index] = ne;
+                stage.flow = Flow::XchgMintIdOwed;
+                send_owed(s, sys);
             }
             Flow::XchgMintId => {
                 s.pending[index] = Pending::zero();

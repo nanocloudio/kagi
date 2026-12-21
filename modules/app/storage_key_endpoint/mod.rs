@@ -27,6 +27,9 @@ use abi::contracts::exchange_http as http;
 pub mod auth_wire;
 #[path = "../../common/chan.rs"]
 pub mod chan;
+#[path = "../../common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/storage_key_endpoint.rs"]
 pub mod endpoint;
 /// The vault's record layouts the mounted storage-key fragments read. This
@@ -85,6 +88,10 @@ struct State {
     /// [`ExchangeOutbox`] for why a dropped answer is the worst failure
     /// available here.
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` or `service_out` can never carry
+    /// was refused with; 0 when none was. Nothing more is sent once it is
+    /// set, and the step fails with it.
+    refused: i32,
     buf: [u8; BUF],
     out: [u8; BUF],
 }
@@ -131,6 +138,7 @@ pub unsafe extern "C" fn module_new(
     s.exch = http_endpoint::Requests::new();
     s.outbox = ExchangeOutbox::new();
     s.call_outbox = ExchangeOutbox::new();
+    s.refused = 0;
     s.next_call = 1;
     params_def::set_defaults(s);
     params_def::parse_tlv(s, params, params_len);
@@ -149,8 +157,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.service_in = dev_channel_port(sys, PORT_INPUT, 1);
             s.resolved = 1;
         }
+        // Every port is the module's to serve: with one unwired, nothing it
+        // takes could be answered.
         if s.request_in < 0 || s.response_out < 0 || s.service_out < 0 || s.service_in < 0 {
-            return StepReturn::Continue;
+            return StepReturn::Done;
         }
         let mut worked = false;
         // A call still held goes before anything new is sent. It does NOT
@@ -163,9 +173,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // call this endpoint is holding. Each waits on the next and nothing
         // moves. Reading answers is never what is blocked, because reading one
         // only ever produces a response to the node, which has its own outbox.
-        let _ = s.call_outbox.flush(sys, s.service_out, &s.call_buf);
+        call_free(s, sys);
         // Answers first: they free slots and answer waiting nodes.
-        while s.outbox.flush(sys, s.response_out, &s.out) && chan::can_read(sys, s.service_in) {
+        while out_free(s, sys) && chan::can_read(sys, s.service_in) {
             let n = (sys.channel_read)(s.service_in, s.buf.as_mut_ptr(), BUF);
             if n <= 0 {
                 break;
@@ -200,7 +210,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         let now = dev_millis(sys);
-        while s.outbox.flush(sys, s.response_out, &s.out) {
+        while out_free(s, sys) {
             let Some((id, credit)) = s.table.expire(now, u64::from(s.timeout_ms)) else {
                 break;
             };
@@ -208,9 +218,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             worked = true;
         }
         for _ in 0..MAX_REQUESTS_PER_STEP {
-            if !s.outbox.flush(sys, s.response_out, &s.out)
-                || !s.call_outbox.flush(sys, s.service_out, &s.call_buf)
-            {
+            if !out_free(s, sys) || !call_free(s, sys) {
                 break;
             }
             if !chan::can_read(sys, s.request_in) {
@@ -230,7 +238,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // body only up to what this endpoint has granted.
             if let Some((gid, bytes)) = s.exch.take_grant() {
                 if let Some(n) = http_endpoint::write_grant(&gid, bytes, &mut s.out) {
-                    s.outbox.send(sys, s.response_out, &s.out, n);
+                    out_send(s, sys, n);
                 }
             }
             if let Some((rid, why)) = s.exch.take_refusal() {
@@ -240,11 +248,24 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 handle(s, sys, at, now);
             }
         }
-        if worked {
-            StepReturn::Burst
-        } else {
-            StepReturn::Continue
+        // A record a port can never carry: holding it would wait for a drain
+        // that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
         }
+        if worked {
+            return StepReturn::Burst;
+        }
+        // A request unanswered past the timeout is answered 504; while an
+        // answer is held, the drained channel steps the module instead.
+        if !s.outbox.holding() {
+            let mut wake = Wake::new(now);
+            if let Some(at) = s.table.next_expiry_ms(u64::from(s.timeout_ms)) {
+                wake.at(at);
+            }
+            wake.arm(sys);
+        }
+        StepReturn::Continue
     }
 }
 
@@ -287,7 +308,11 @@ unsafe fn handle(s: &mut State, sys: &SyscallTable, at: usize, now: u64) {
             match sealed {
                 // Placed now or held for the next step: owed either way.
                 Some(n) => {
-                    s.call_outbox.send(sys, s.service_out, &s.call_buf, n);
+                    if s.refused == 0 {
+                        if let Err(rc) = s.call_outbox.send(sys, s.service_out, &s.call_buf, n) {
+                            s.refused = rc;
+                        }
+                    }
                 }
                 None => {
                     // Release the slot the admit took: no answer will come.
@@ -313,5 +338,48 @@ unsafe fn respond(
     else {
         return;
     };
-    s.outbox.send(sys, s.response_out, &s.out, total);
+    out_send(s, sys, total);
+}
+
+/// Whether an answer can be written now: the one held, if any, has left. A
+/// held answer that can never land is recorded in `refused`, and nothing is
+/// written behind it.
+unsafe fn out_free(s: &mut State, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.outbox.flush(sys, s.response_out, &s.out) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte answer staged in `out`: placed now, or held for
+/// [`out_free`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+unsafe fn out_send(s: &mut State, sys: &SyscallTable, n: usize) {
+    if s.refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.outbox.send(sys, s.response_out, &s.out, n) {
+        s.refused = rc;
+    }
+}
+
+/// Whether a call can be written now: the one held, if any, has left. A held
+/// call that can never land is recorded in `refused`.
+unsafe fn call_free(s: &mut State, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.call_outbox.flush(sys, s.service_out, &s.call_buf) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
 }

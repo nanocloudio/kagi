@@ -50,6 +50,9 @@ use fluxor_sdk::crypto::sha256::*;
 pub mod auth_wire;
 #[path = "../../common/chan.rs"]
 pub mod chan;
+#[path = "../../common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/custody_authority_service.rs"]
 pub mod custody_authority_service;
 #[path = "../../common/issuer_key.rs"]
@@ -136,6 +139,10 @@ struct ModuleState {
     ready_len: [u16; ready::PROBES],
     requests: Collector<Http, MAX_EXCHANGES, MAX_TARGET, MAX_META, MAX_REQUEST>,
     outbox: ExchangeOutbox,
+    /// The answer a record `out_responses` can never carry was refused with; 0
+    /// when none was. Nothing more is sent once it is set, and the step
+    /// fails with it.
+    refused: i32,
     req_buf: [u8; x::RECORD_MAX],
     out: [u8; x::RECORD_MAX],
     cert_inbox: [u8; 3 + CERT_INBOX],
@@ -265,15 +272,23 @@ unsafe fn write_frame(sys: &SyscallTable, ch: i32, frame: &[u8]) -> bool {
     chan::channel_write_msg(sys, ch, frame[0], &frame[3..]) > 0
 }
 
+/// Wall-clock Unix milliseconds, or 0 when the platform vouches for no clock.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table handed to `module_new`.
+unsafe fn trusted_now_ms(sys: &SyscallTable) -> u64 {
+    let obs = dev_trusted_unix(sys);
+    if time_policy::now_for(time_policy::Decision::CredentialWindow, &obs).is_none() {
+        return 0;
+    }
+    dev_unix_millis(sys)
+}
+
 impl ca::Host for ModuleHost<'_> {
     fn now_ms(&mut self) -> u64 {
         // SAFETY: `sys` is the live syscall table handed to `module_new`.
-        let obs = unsafe { dev_trusted_unix(self.sys) };
-        if time_policy::now_for(time_policy::Decision::CredentialWindow, &obs).is_none() {
-            return 0;
-        }
-        // SAFETY: as above.
-        unsafe { dev_unix_millis(self.sys) }
+        unsafe { trusted_now_ms(self.sys) }
     }
 
     fn sha256(&self) -> tg::Sha256Fn {
@@ -396,6 +411,7 @@ pub unsafe extern "C" fn module_new(
         s.ready_len = [0; ready::PROBES];
         s.requests = Collector::new();
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.key = issuer_key::IssuerKey::empty();
         s.key_pending = issuer_key::PendingRecord::empty();
         s.issuer_len = 0;
@@ -473,9 +489,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        drain_key(s, sys);
-        drain_ca_key(s, sys);
-        let mut worked = drain_certs(s, sys);
+        let mut worked = drain_key(s, sys);
+        worked |= drain_ca_key(s, sys);
+        worked |= drain_certs(s, sys);
         let ModuleState {
             in_auth,
             in_ledger,
@@ -538,11 +554,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         authority.tick(&mut host);
         worked |= serve_ready(s, sys);
-        if worked {
-            StepReturn::Burst
-        } else {
-            StepReturn::Continue
+        // An answer the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
         }
+        if worked {
+            return StepReturn::Burst;
+        }
+        let mut wake = Wake::new(dev_millis(sys));
+        let wall = trusted_now_ms(sys);
+        if let (true, Some(at)) = (wall != 0, s.authority.next_tick_ms()) {
+            wake.within(at.saturating_sub(wall));
+        }
+        wake.arm(sys);
+        StepReturn::Continue
     }
 }
 
@@ -559,7 +585,7 @@ unsafe fn serve_ready(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let mut worked = false;
     // Answers first: a question is taken only when its answer could leave.
     for slot in 0..ready::PROBES {
-        if !s.outbox.flush(sys, s.out_responses, &s.out) {
+        if !out_free(s, sys) {
             return worked;
         }
         let n = usize::from(s.ready_len[slot]);
@@ -573,7 +599,7 @@ unsafe fn serve_ready(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         }
     }
     for _ in 0..2 {
-        if !s.outbox.flush(sys, s.out_responses, &s.out) || !chan::can_read(sys, s.in_requests) {
+        if !out_free(s, sys) || !chan::can_read(sys, s.in_requests) {
             break;
         }
         let n = (sys.channel_read)(s.in_requests, s.req_buf.as_mut_ptr(), s.req_buf.len());
@@ -587,7 +613,7 @@ unsafe fn serve_ready(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         };
         if let Some((id, bytes)) = s.requests.take_grant() {
             if let Some(len) = x::write_credit(&id, bytes, &mut s.out) {
-                s.outbox.send(sys, s.out_responses, &s.out, len);
+                out_send(s, sys, len);
             }
         }
         if let Some((id, why)) = s.requests.take_refusal() {
@@ -630,7 +656,7 @@ unsafe fn take_question(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
         env[1..3].copy_from_slice(&2u16.to_le_bytes());
         env[3..].copy_from_slice(&[ready::status::BUSY, 0]);
         if let Some(n) = typed_exchange::write_answer(&id, &env, &mut s.out) {
-            s.outbox.send(sys, s.out_responses, &s.out, n);
+            out_send(s, sys, n);
         }
         return;
     };
@@ -681,7 +707,43 @@ unsafe fn answer_ready(
         return;
     };
     if let Some(total) = typed_exchange::seal_answer(id, len, &mut s.out) {
-        s.outbox.send(sys, s.out_responses, &s.out, total);
+        out_send(s, sys, total);
+    }
+}
+
+/// Whether an answer can be written now: the one held, if any, has left.
+/// A held answer that can never land is recorded in `refused`, and nothing is
+/// written behind it.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn out_free(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.outbox.flush(sys, s.out_responses, &s.out) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte answer staged in `out`: placed now, or held for
+/// [`out_free`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn out_send(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.outbox.send(sys, s.out_responses, &s.out, n) {
+        s.refused = rc;
     }
 }
 
@@ -692,26 +754,30 @@ unsafe fn answer_ready(
 /// As `serve_ready`.
 unsafe fn answer_status(s: &mut ModuleState, sys: &SyscallTable, id: &ExchangeId, status: u16) {
     if let Some(n) = typed_exchange::write_status(id, status, &mut s.out) {
-        s.outbox.send(sys, s.out_responses, &s.out, n);
+        out_send(s, sys, n);
     }
 }
 
 /// Take the CA's public key from a VERIFY `MSG_KEY_ADD` on `ca_key`: the
 /// anchor a host certificate must chain to. The latest one is the anchor.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live syscall table.
-unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_ca_key < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_ca_key) {
             break;
         }
         let mut buf = [0u8; 512];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_ca_key, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_KEY_ADD {
             continue;
         }
@@ -726,6 +792,7 @@ unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) {
             let _ = s.authority.config.set_anchor(&anchor[..n]);
         }
     }
+    read
 }
 
 /// Take host certificates off `cert_in`. True when a frame was read.
@@ -761,36 +828,41 @@ unsafe fn drain_certs(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 
 /// Take the TRANSFER_GRANT signing key from a `MSG_KEY_ADD`.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live syscall table.
-unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key < 0 {
-        return;
+        return false;
     }
     if s.key_pending.is_held() {
         let mut held = [0u8; issuer_key::KEY_RECORD_MAX];
         let n = s.key_pending.take(&mut held);
         if take_key_record(s, sys, &held[..n]) {
             s.key_pending.hold(&held[..n]);
-            return;
+            return false;
         }
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key) {
             break;
         }
         let mut buf = [0u8; 256];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_KEY_ADD {
             continue;
         }
         let payload = &buf[..usize::from(plen)];
         if take_key_record(s, sys, payload) {
             s.key_pending.hold(payload);
-            return;
+            return true;
         }
     }
+    read
 }
 
 /// # Safety

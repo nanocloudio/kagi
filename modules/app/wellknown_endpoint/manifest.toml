@@ -19,7 +19,10 @@ binding = ["http"]
 name = "response_out"
 direction = "output"
 content_type = "ExchangeResponse"
-buffer_size = 8192
+# A document fills a whole exchange record: the ring holds one with its
+# prefix, which a ring of the record's own size cannot.
+buffer_size = 16384
+max_record = 8192
 
 # Public keys and revocations arrive on one control port. Each is a typed
 # frame and this module takes both, which is what lets one channel feed two

@@ -75,6 +75,9 @@ pub mod issuer_key;
 use abi::contracts::key_vault;
 #[path = "../../common/time_policy.rs"]
 pub mod time_policy;
+#[path = "../../common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/x509_leaf.rs"]
 pub mod x509_leaf;
 
@@ -319,6 +322,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let mut did = false;
         if s.state == ST_OPENING {
             if now < s.next_at || !open(s, sys, now) {
+                arm_wake(s, sys, now);
                 return StepReturn::Continue;
             }
             did = true;
@@ -328,11 +332,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         did |= mint(s, sys, now);
         did |= flush(s, sys, now);
         if did {
-            StepReturn::Burst
-        } else {
-            StepReturn::Continue
+            return StepReturn::Burst;
         }
+        arm_wake(s, sys, now);
+        StepReturn::Continue
     }
+}
+
+/// Arm the next step on the clock: the next open of the key, the next
+/// certificate request or the renewal, and while certified the next carrier
+/// or the staleness of the one waiting. A chain arriving, and a full output
+/// draining, step the module by themselves.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn arm_wake(s: &ModuleState, sys: &SyscallTable, now: u64) {
+    let mut wake = Wake::new(now);
+    if s.state == ST_CERTIFIED {
+        wake.at(s.renew_at.max(s.next_at));
+        wake.at(if s.pending_len == 0 {
+            s.mint_at
+        } else {
+            s.pending_stale_at
+        });
+    } else {
+        wake.at(s.next_at);
+    }
+    wake.arm(sys);
 }
 
 /// `OPEN_OR_GENERATE` the label's P-256 key. True once open.
@@ -444,11 +471,9 @@ unsafe fn request(s: &mut ModuleState, sys: &SyscallTable, now: u64) -> bool {
     let frame = cm::identity_req(&s.point);
     #[expect(clippy::cast_possible_wrap, reason = "68 bytes")]
     let whole = frame.len() as i32;
-    if (sys.channel_write)(s.out_req, frame.as_ptr(), frame.len()) == whole {
-        s.next_at = now + REQ_PERIOD_MS;
-        return true;
-    }
-    false
+    // Asked again a period on, whether it went or found the channel full.
+    s.next_at = now + REQ_PERIOD_MS;
+    (sys.channel_write)(s.out_req, frame.as_ptr(), frame.len()) == whole
 }
 
 /// Mint the next carrier into `pending` when one is due.

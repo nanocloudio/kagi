@@ -233,6 +233,10 @@ struct ModuleState {
     /// refused write holds the answer instead of losing it. See
     /// [`ExchangeOutbox`] for why silence is the worst way to fail.
     outbox: ExchangeOutbox,
+    /// The answer a record `out_responses` can never carry was refused with; 0
+    /// when none was. Nothing more is sent once it is set, and the step
+    /// fails with it.
+    refused: i32,
 
     buf: [u8; abi::CHANNEL_BUFFER_SIZE],
     out: [u8; abi::CHANNEL_BUFFER_SIZE],
@@ -347,6 +351,7 @@ pub extern "C" fn module_new(
         s.out_responses = out_chan;
         s.exch = http_endpoint::Requests::new();
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.in_key = dev_channel_port(sys, 0, 1);
         s.out_state = dev_channel_port(sys, 1, 1);
         s.in_state = dev_channel_port(sys, 0, 2);
@@ -404,14 +409,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
 
         // Key updates first, so a same-step request uses the latest key.
-        drain_key_material(s, sys);
-
-        let mut worked = drain_claims(s, sys);
+        let mut worked = drain_key_material(s, sys);
+        worked |= drain_claims(s, sys);
         for _ in 0..MAX_REQS_PER_STEP {
             // What is already owed goes out first, and nothing new is read
             // until it has gone: a record read and then dropped on a refused
             // write answers its request with silence.
-            if !s.outbox.flush(sys, s.out_responses, &s.out) {
+            if !out_free(s, sys) {
                 break;
             }
             if !chan::can_read(sys, s.in_requests) {
@@ -434,7 +438,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // body only up to what this endpoint has granted.
             if let Some((gid, bytes)) = s.exch.take_grant() {
                 if let Some(n) = http_endpoint::write_grant(&gid, bytes, &mut s.out) {
-                    s.outbox.send(sys, s.out_responses, &s.out, n);
+                    out_send(s, sys, n);
                 }
             }
             // A refusal is still a decision, and the caller is owed it: an
@@ -448,6 +452,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // An answer the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
         if worked {
             StepReturn::Burst
         } else {
@@ -459,21 +468,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// Drain `verify_key`, keeping the key lifecycle into the keyset
 /// (`[alg u8][kid_len u8][kid][pubkey_len u8][pubkey]`).
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
 /// `&SyscallTable` whose function pointers reach live kernel routines per the
 /// module ABI in `fluxor_abi`.
-unsafe fn drain_key_material(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key_material(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key) {
             break;
         }
         let mut buf = [0u8; 256];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key, &mut buf);
+        read = true;
         let payload = &buf[..plen as usize];
         // The whole key lifecycle, not a single overwriting delivery. See
         // `verify_keyset.rs`: a keyset holding one key and discarding the
@@ -481,6 +494,7 @@ unsafe fn drain_key_material(s: &mut ModuleState, sys: &SyscallTable) {
         // leaves an unknown kid checked against whatever arrived last.
         s.keyset.apply(msg_type, payload);
     }
+    read
 }
 
 /// Decide one collected request and answer it.
@@ -875,7 +889,9 @@ unsafe fn drain_claims(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         return false;
     }
     let mut worked = false;
-    while chan::can_read(sys, s.in_state) {
+    // Each reply answers one admission, so one is read only once the answer
+    // before it has gone.
+    while out_free(s, sys) && chan::can_read(sys, s.in_state) {
         let mut buf = [0u8; 1024];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_state, &mut buf);
         if msg_type == 0 {
@@ -927,6 +943,42 @@ unsafe fn drain_claims(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     worked
 }
 
+/// Whether an answer can be written now: the one held, if any, has left.
+/// A held answer that can never land is recorded in `refused`, and nothing is
+/// written behind it.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn out_free(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.outbox.flush(sys, s.out_responses, &s.out) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte answer staged in `out`: placed now, or held for
+/// [`out_free`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn out_send(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.outbox.send(sys, s.out_responses, &s.out, n) {
+        s.refused = rc;
+    }
+}
+
 unsafe fn respond(
     s: &mut ModuleState,
     sys: &SyscallTable,
@@ -940,7 +992,7 @@ unsafe fn respond(
     else {
         return;
     };
-    s.outbox.send(sys, s.out_responses, &s.out, total);
+    out_send(s, sys, total);
 }
 
 #[no_mangle]

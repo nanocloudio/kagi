@@ -298,6 +298,17 @@ impl Service {
             }
         }
     }
+
+    /// When [`Self::tick`] next has an operation to expire, on the clock
+    /// [`Host::now_ms`] reads: `None` while no ledger stage is waiting.
+    #[must_use]
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        self.ops
+            .iter()
+            .filter(|op| op.live)
+            .map(|op| op.deadline_ms.saturating_add(1))
+            .min()
+    }
 }
 
 impl Default for Service {

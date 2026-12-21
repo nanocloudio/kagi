@@ -11,6 +11,11 @@ hardware_targets = ["bcm2712", "linux"]
 # numbers this module emits are what the tree's WCET constants are checked
 # against; `docs/performance/step-costs.md` is the table it fills.
 
+# One operation per step, a step every 6 ms: the beats arrive at a pace the
+# telemetry transport carries, and the bench takes no more of its domain
+# than one operation in each window.
+cadence_ms = { earliest = 6, latest = 7 }
+
 [[resources]]
 requires_contract = "key_vault"
 access = "write"

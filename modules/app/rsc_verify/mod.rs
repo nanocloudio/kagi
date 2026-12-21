@@ -86,6 +86,10 @@ struct ModuleState {
     cache: rv::Cache,
     requests: Collector<Http, MAX_EXCHANGES, MAX_TARGET, MAX_META, MAX_REQUEST>,
     outbox: ExchangeOutbox,
+    /// The answer a record `out_responses` can never carry was refused
+    /// with; 0 when none was. Nothing more is sent once it is set, and the
+    /// step fails with it.
+    refused: i32,
     body: [u8; MAX_REQUEST],
     buf: [u8; x::RECORD_MAX],
     out: [u8; x::RECORD_MAX],
@@ -129,6 +133,7 @@ pub extern "C" fn module_new(
         core::ptr::write_bytes(&mut s.cache, 0, 1);
         s.requests = Collector::new();
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         dev_log(sys, 3, b"[rsc-verify] init".as_ptr(), 17);
         0
     }
@@ -143,7 +148,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let mut worked = false;
         for _ in 0..MAX_REQS_PER_STEP {
-            if !s.outbox.flush(sys, s.out_responses, &s.out) {
+            if !out_free(s, sys) {
                 break;
             }
             if !chan::can_read(sys, s.in_requests) {
@@ -160,7 +165,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             };
             if let Some((id, bytes)) = s.requests.take_grant() {
                 if let Some(len) = x::write_credit(&id, bytes, &mut s.out) {
-                    s.outbox.send(sys, s.out_responses, &s.out, len);
+                    out_send(s, sys, len);
                 }
             }
             if let Some((id, why)) = s.requests.take_refusal() {
@@ -169,6 +174,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if let Ok(Some(at)) = outcome {
                 handle(s, sys, at);
             }
+        }
+        // An answer the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
         }
         if worked {
             StepReturn::Burst
@@ -210,7 +220,7 @@ unsafe fn handle(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
         return;
     };
     if let Some(total) = typed_exchange::seal_answer(&id, len, &mut s.out) {
-        s.outbox.send(sys, s.out_responses, &s.out, total);
+        out_send(s, sys, total);
     }
 }
 
@@ -283,7 +293,43 @@ unsafe fn decide(
 /// As `handle`.
 unsafe fn answer_status(s: &mut ModuleState, sys: &SyscallTable, id: &ExchangeId, status: u16) {
     if let Some(n) = typed_exchange::write_status(id, status, &mut s.out) {
-        s.outbox.send(sys, s.out_responses, &s.out, n);
+        out_send(s, sys, n);
+    }
+}
+
+/// Whether an answer can be written now: the one held, if any, has left. A
+/// held answer that can never land is recorded in `refused`, and nothing is
+/// written behind it.
+///
+/// # Safety
+///
+/// As `handle`.
+unsafe fn out_free(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.outbox.flush(sys, s.out_responses, &s.out) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte answer staged in `out`: placed now, or held for
+/// [`out_free`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// As `handle`.
+unsafe fn out_send(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.outbox.send(sys, s.out_responses, &s.out, n) {
+        s.refused = rc;
     }
 }
 

@@ -281,6 +281,10 @@ struct ModuleState {
     /// refused write holds the answer instead of losing it. See
     /// [`ExchangeOutbox`] for why silence is the worst way to fail.
     outbox: ExchangeOutbox,
+    /// The answer a record `out_responses` or `out_mail` can never carry was
+    /// refused with; 0 when none was. Nothing more is sent once it is set,
+    /// and the step fails with it.
+    refused: i32,
 
     buf: [u8; x::RECORD_MAX],
     out: [u8; x::RECORD_MAX],
@@ -636,11 +640,7 @@ unsafe fn submit_mail(s: &mut ModuleState, sys: &SyscallTable, to: &[u8], code: 
     // The body waits on the provider's credit, which comes back on
     // `mail_in`: without that port it could never be sent. A submission
     // whose body is still owed holds the one body buffer.
-    if s.out_mail < 0
-        || s.in_mail < 0
-        || s.mail_open != 0
-        || !s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf)
-    {
+    if s.out_mail < 0 || s.in_mail < 0 || s.mail_open != 0 || !mail_free(s, sys) {
         s.enrol_mail_failed = s.enrol_mail_failed.saturating_add(1);
         return;
     }
@@ -694,7 +694,7 @@ unsafe fn submit_mail(s: &mut ModuleState, sys: &SyscallTable, to: &[u8], code: 
     s.mail_credit = 0;
     s.mail_open = 1;
     // Placed now or held for the next step: either way it is submitted.
-    s.mail_outbox.send(sys, s.out_mail, &s.mail_buf, n);
+    mail_send(s, sys, n);
     s.enrol_mail_submitted = s.enrol_mail_submitted.saturating_add(1);
 }
 
@@ -714,7 +714,7 @@ unsafe fn drain_mail(s: &mut ModuleState, sys: &SyscallTable) {
     }
     // A held submission goes out before results are read, so a relay that
     // was busy gets it as soon as it can take it.
-    s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf);
+    mail_free(s, sys);
     while chan::can_read(sys, s.in_mail) {
         let mut buf = [0u8; x::RECORD_MAX];
         let n = (sys.channel_read)(s.in_mail, buf.as_mut_ptr(), buf.len());
@@ -766,7 +766,7 @@ unsafe fn drain_mail(s: &mut ModuleState, sys: &SyscallTable) {
 /// As `drain_key`.
 unsafe fn send_mail_body(s: &mut ModuleState, sys: &SyscallTable) {
     while s.mail_open != 0 && s.mail_credit != 0 {
-        if !s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf) {
+        if !mail_free(s, sys) {
             return;
         }
         let (sent, len) = (usize::from(s.mail_body_sent), usize::from(s.mail_body_len));
@@ -781,12 +781,47 @@ unsafe fn send_mail_body(s: &mut ModuleState, sys: &SyscallTable) {
             s.enrol_mail_failed = s.enrol_mail_failed.saturating_add(1);
             return;
         };
-        s.mail_outbox.send(sys, s.out_mail, &s.mail_buf, n);
+        mail_send(s, sys, n);
         s.mail_body_sent = (sent + take) as u16;
         s.mail_credit -= take as u32;
         if last {
             s.mail_open = 0;
         }
+    }
+}
+
+/// Whether a submission record can be written now: the one held, if any, has
+/// left. A held record that can never land is recorded in `refused`, and
+/// nothing is written behind it.
+///
+/// # Safety
+///
+/// As `drain_key`.
+unsafe fn mail_free(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.mail_outbox.flush(sys, s.out_mail, &s.mail_buf) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte submission record staged in `mail_buf`: placed now, or
+/// held for [`mail_free`]. One that can never land is recorded in `refused`.
+///
+/// # Safety
+///
+/// As `drain_key`.
+unsafe fn mail_send(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.mail_outbox.send(sys, s.out_mail, &s.mail_buf, n) {
+        s.refused = rc;
     }
 }
 
@@ -1022,6 +1057,7 @@ pub extern "C" fn module_new(
         s.out_responses = out_chan;
         s.exch = http_endpoint::Requests::new();
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.mail_outbox = ExchangeOutbox::new();
         s.next_mail = 1;
         s.in_key = dev_channel_port(sys, 0, 1);
@@ -1105,19 +1141,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
 
-        drain_key(s, sys);
-        drain_auth(s, sys);
+        let mut worked = drain_key(s, sys);
+        worked |= drain_auth(s, sys);
         // Ledger replies before new requests, so a redemption that can be
         // completed this step is completed rather than held for another.
         drain_state(s, sys);
         drain_mail(s, sys);
 
-        let mut worked = false;
         for _ in 0..MAX_REQS_PER_STEP {
             // What is already owed goes out first, and nothing new is read
             // until it has gone: a record read and then dropped on a refused
             // write answers its request with silence.
-            if !s.outbox.flush(sys, s.out_responses, &s.out) {
+            if !out_free(s, sys) {
                 break;
             }
             if !chan::can_read(sys, s.in_requests) {
@@ -1138,7 +1173,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // body only up to what this endpoint has granted.
             if let Some((gid, bytes)) = s.exch.take_grant() {
                 if let Some(n) = http_endpoint::write_grant(&gid, bytes, &mut s.out) {
-                    s.outbox.send(sys, s.out_responses, &s.out, n);
+                    out_send(s, sys, n);
                 }
             }
             // A refusal is still a decision, and the caller is owed it: an
@@ -1152,6 +1187,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // An answer the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
         if worked {
             StepReturn::Burst
         } else {
@@ -1162,28 +1202,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
 /// Take this profile's signing key from a `MSG_KEY_ADD`.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
 /// `&SyscallTable` per the module ABI.
-unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key < 0 {
-        return;
+        return false;
     }
     if s.key_pending.is_held() {
         let mut held = [0u8; issuer_key::KEY_RECORD_MAX];
         let n = s.key_pending.take(&mut held);
         if take_key_record(s, sys, &held[..n]) {
             s.key_pending.hold(&held[..n]);
-            return;
+            return false;
         }
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key) {
             break;
         }
         let mut buf = [0u8; 256];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key, &mut buf);
+        read = true;
         // The key lifecycle, not a single raw-key delivery. This endpoint
         // signs one artefact shape and holds one key for it, so it takes
         // the ADD for its own profile and ignores everything else on the
@@ -1194,9 +1238,10 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
         }
         if take_key_record(s, sys, payload) {
             s.key_pending.hold(payload);
-            return;
+            return true;
         }
     }
+    read
 }
 
 /// Act on one key ADD record. True when the vault could not open its key
@@ -2009,19 +2054,23 @@ unsafe fn begin_start(
 
 /// Answer one operator request on the control plane.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// As `drain_key`.
-unsafe fn drain_auth(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_auth(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_auth < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..2 {
         if !chan::can_read(sys, s.in_auth) {
             break;
         }
         let mut buf = [0u8; 512];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_auth, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_ENROL_AUTH_REQ {
             continue;
         }
@@ -2030,6 +2079,7 @@ unsafe fn drain_auth(s: &mut ModuleState, sys: &SyscallTable) {
         };
         mint_authorisation(s, sys, req.correlation, req.ttl_seconds);
     }
+    read
 }
 
 /// Draw an authorisation and stage its durable record.
@@ -2502,7 +2552,9 @@ unsafe fn drain_state(s: &mut ModuleState, sys: &SyscallTable) {
     if s.in_state < 0 {
         return;
     }
-    while chan::can_read(sys, s.in_state) {
+    // A reply can end in an answer, so one is read only once the answer
+    // before it has gone.
+    while out_free(s, sys) && chan::can_read(sys, s.in_state) {
         let mut frame = [0u8; 512];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_state, &mut frame);
         if msg_type == 0 {
@@ -3401,7 +3453,43 @@ unsafe fn respond(
     else {
         return;
     };
-    s.outbox.send(sys, s.out_responses, &s.out, total);
+    out_send(s, sys, total);
+}
+
+/// Whether an answer can be written now: the one held, if any, has left.
+/// A held answer that can never land is recorded in `refused`, and nothing is
+/// written behind it.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn out_free(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match s.outbox.flush(sys, s.out_responses, &s.out) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte answer staged in `out`: placed now, or held for
+/// [`out_free`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn out_send(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.outbox.send(sys, s.out_responses, &s.out, n) {
+        s.refused = rc;
+    }
 }
 
 #[no_mangle]

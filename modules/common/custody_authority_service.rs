@@ -516,6 +516,20 @@ impl Authority {
         }
     }
 
+    /// When [`Self::tick`] next has a check to refuse or a readiness
+    /// question to answer, on the clock [`Host::now_ms`] reads: `None` while
+    /// nothing waits on the ledger.
+    #[must_use]
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        let ops = self
+            .ops
+            .iter()
+            .filter(|op| op.live)
+            .map(|op| op.deadline_ms);
+        let probes = self.probes.iter().filter(|p| p.live).map(|p| p.deadline_ms);
+        ops.chain(probes).min().map(|at| at.saturating_add(1))
+    }
+
     /// A chain from the enrolment path (`identity_cert`'s payload: `leaf
     /// DER ‖ issuer DER ‖ …`). Taken when the leaf is one the CA signed and
     /// names an enrolled host (`spiffe://<trust domain>/host/<id>`); the

@@ -295,6 +295,10 @@ struct ModuleState {
     outbox: ExchangeOutbox,
     /// The one mint call owed to `mint_out`.
     mint_outbox: ExchangeOutbox,
+    /// The answer a record either port can never carry was refused with; 0
+    /// when none was. Nothing more is sent once it is set, and the step fails
+    /// with it.
+    refused: i32,
     /// The record being read.
     buf: [u8; x::RECORD_MAX],
     /// The record being written to `response_out`.
@@ -420,6 +424,7 @@ pub extern "C" fn module_new(
         s.requests = Collector::new();
         s.outbox = ExchangeOutbox::new();
         s.mint_outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.grant_ok = 0;
         s.grant_mint_failed = 0;
         s.keyset = verify_keyset::Keyset::new();
@@ -478,6 +483,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         worked |= drain_state(s, sys);
         worked |= drain_mint(s, sys);
         worked |= drain_requests(s, sys);
+        // A record a port can never carry: holding it would wait for a drain
+        // that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
         if worked {
             StepReturn::Burst
         } else {
@@ -514,8 +524,14 @@ unsafe fn drain_keys(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live `SyscallTable`.
 unsafe fn clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let answers = s.outbox.flush(sys, s.out_replies, &s.out);
-    let calls = s.mint_outbox.flush(sys, s.out_mint, &s.mint_buf);
+    let answers = placed(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out);
+    let calls = placed(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+    );
     answers && calls
 }
 
@@ -531,7 +547,56 @@ unsafe fn clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// the call had gone. Each waits on the next, and the path stays wedged for
 /// as long as the graph runs.
 unsafe fn answers_clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    s.outbox.flush(sys, s.out_replies, &s.out)
+    placed(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out)
+}
+
+/// Place what `outbox` holds on `chan`: true when it is clear. A held record
+/// that can never land is recorded in `refused`; once one is, nothing reads
+/// as clear, so nothing is written behind it.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table and `buf` still holds the staged record.
+unsafe fn placed(
+    refused: &mut i32,
+    outbox: &mut ExchangeOutbox,
+    sys: &SyscallTable,
+    chan: i32,
+    buf: &[u8],
+) -> bool {
+    if *refused != 0 {
+        return false;
+    }
+    match outbox.flush(sys, chan, buf) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            *refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte record staged in `buf` on `chan`: placed now, or held
+/// for [`placed`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// As [`placed`].
+unsafe fn offer(
+    refused: &mut i32,
+    outbox: &mut ExchangeOutbox,
+    sys: &SyscallTable,
+    chan: i32,
+    buf: &[u8],
+    n: usize,
+) {
+    if *refused != 0 {
+        return;
+    }
+    if let Err(rc) = outbox.send(sys, chan, buf, n) {
+        *refused = rc;
+    }
 }
 
 /// Answer `id` with the envelope `encode` writes. An answer that does not
@@ -551,7 +616,7 @@ unsafe fn answer(
         return false;
     };
     if let Some(n) = typed_exchange::seal_answer(id, len, &mut s.out) {
-        s.outbox.send(sys, s.out_replies, &s.out, n);
+        offer(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out, n);
     }
     true
 }
@@ -563,7 +628,7 @@ unsafe fn answer(
 /// Caller holds an exclusive `&mut ModuleState` and a live `SyscallTable`.
 unsafe fn answer_status(s: &mut ModuleState, sys: &SyscallTable, id: &ExchangeId, status: u16) {
     if let Some(n) = typed_exchange::write_status(id, status, &mut s.out) {
-        s.outbox.send(sys, s.out_replies, &s.out, n);
+        offer(&mut s.refused, &mut s.outbox, sys, s.out_replies, &s.out, n);
     }
 }
 
@@ -678,7 +743,14 @@ unsafe fn drain_requests(s: &mut ModuleState, sys: &SyscallTable) -> bool {
         };
         if let Some((id, bytes)) = s.requests.take_grant() {
             if let Some(len) = x::write_credit(&id, bytes, &mut s.out) {
-                s.outbox.send(sys, s.out_replies, &s.out, len);
+                offer(
+                    &mut s.refused,
+                    &mut s.outbox,
+                    sys,
+                    s.out_replies,
+                    &s.out,
+                    len,
+                );
             }
         }
         if let Some((id, why)) = s.requests.take_refusal() {
@@ -1469,7 +1541,14 @@ unsafe fn emit_mint(s: &mut ModuleState, sys: &SyscallTable, index: usize, entry
     };
     // Placed now or held for the next step: either way the call is owed and
     // the entry waits on its answer.
-    s.mint_outbox.send(sys, s.out_mint, &s.mint_buf, n);
+    offer(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+        n,
+    );
     // Re-stage the SAME entry to await the mint's answer. sub/jkt are no
     // longer needed (the request is out) but the caller is, to answer on.
     let mut staged = *entry;

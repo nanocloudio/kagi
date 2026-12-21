@@ -300,14 +300,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        drain_key(s, sys);
+        let mut worked = drain_key(s, sys);
         if s.key_pending != 0 {
             open_recovery_key(s, sys);
             if s.key_pending != 0 {
                 return StepReturn::Continue;
             }
         }
-        let mut worked = false;
         for _ in 0..MAX_ORDERS_PER_STEP {
             if !chan::can_read(sys, s.in_orders) || !chan::can_write(sys, s.out_results) {
                 break;
@@ -336,19 +335,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
 /// Take the issuer's storage-grant verification key.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// As `open_recovery_key`.
-unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key) {
             break;
         }
         let mut buf = [0u8; 256];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_KEY_ADD {
             continue;
         }
@@ -375,6 +378,7 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
         }
         s.issuer_suite = rec.suite;
     }
+    read
 }
 
 /// Wall-clock milliseconds, or 0 when the platform does not vouch for its

@@ -40,7 +40,7 @@
 //!
 //! They arrive on different channels and can therefore arrive out of order.
 //! An admission request whose identity has not landed yet is **held**, for a
-//! bounded number of steps, and refused when that budget runs out. It is
+//! bounded time, and refused when that bound runs out. It is
 //! never admitted on the assumption that the identity is merely late: an
 //! ordering accident must not become an authentication bypass.
 //!
@@ -121,19 +121,18 @@ const MAX_SVID: usize = 32;
 const MAX_CONNS: usize = 32;
 /// Admission requests held waiting for an identity at once.
 const MAX_PENDING: usize = 16;
-/// How many steps an admission request may wait for its identity.
+/// How long, in ms, an admission request may wait for its identity.
 ///
 /// The two edges are driven by the same scheduler, so an identity that is
-/// coming at all arrives quickly — but "quickly" is measured in scheduler
-/// steps on a loaded host, not in handshakes, and `tls` latches the identity
-/// and RETRIES it on backpressure, so it can be several steps behind the
-/// upgrade it belongs to. At a 500 µs tick this is about two seconds:
-/// generous enough that a busy graph does not refuse honest clients, and
-/// bounded so a refusal is still a refusal rather than a hang.
+/// coming at all arrives quickly — but `tls` latches the identity and
+/// RETRIES it on backpressure, so on a loaded host it can trail the upgrade
+/// it belongs to. Two seconds is generous enough that a busy graph does not
+/// refuse honest clients, and bounded so a refusal is still a refusal rather
+/// than a hang.
 ///
 /// Waiting longer is always safe. The failure direction that matters is
-/// admitting without an identity, which no budget can cause.
-const PENDING_MAX_STEPS: u16 = 4000;
+/// admitting without an identity, which no bound can cause.
+const PENDING_MAX_MS: u32 = 2000;
 
 /// Allowlist capacity, in 32-byte entries.
 const MAX_ALLOWED: usize = 8;
@@ -167,7 +166,8 @@ impl Peer {
 #[derive(Clone, Copy)]
 struct Pending {
     conn: u32,
-    waited: u16,
+    /// `dev_millis` when the request was held.
+    since_ms: u32,
     live: bool,
 }
 
@@ -175,7 +175,7 @@ impl Pending {
     const fn zero() -> Self {
         Self {
             conn: 0,
-            waited: 0,
+            since_ms: 0,
             live: false,
         }
     }
@@ -363,8 +363,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // step as its identity is answered now rather than held for a step.
         drain_peer_identities(s, sys);
         drain_events(s, sys);
-        drain_admissions(s, sys);
-        service_pending(s, sys);
+        let now = now_ms(sys);
+        drain_admissions(s, sys, now);
+        service_pending(s, sys, now);
+        arm_wake(s, sys, now);
 
         StepReturn::Continue
     }
@@ -479,7 +481,7 @@ unsafe fn drain_events(s: &mut ModuleState, sys: &SyscallTable) {
 /// # Safety
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live `SyscallTable`.
-unsafe fn drain_admissions(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_admissions(s: &mut ModuleState, sys: &SyscallTable, now: u32) {
     while chan::can_read(sys, s.in_admit) {
         if !chan::can_write(sys, s.out_admit) {
             break;
@@ -511,17 +513,17 @@ unsafe fn drain_admissions(s: &mut ModuleState, sys: &SyscallTable) {
 
         match lookup(s, view.conn) {
             Some(idx) => decide(s, sys, view.conn, idx),
-            None => hold(s, view.conn),
+            None => hold(s, view.conn, now),
         }
     }
 }
 
-/// Retry held requests, and refuse the ones whose budget has run out.
+/// Retry held requests, and refuse the ones whose wait has run out.
 ///
 /// # Safety
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live `SyscallTable`.
-unsafe fn service_pending(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn service_pending(s: &mut ModuleState, sys: &SyscallTable, now: u32) {
     for i in 0..MAX_PENDING {
         if !s.pending[i].live {
             continue;
@@ -535,8 +537,7 @@ unsafe fn service_pending(s: &mut ModuleState, sys: &SyscallTable) {
             decide(s, sys, conn, idx);
             continue;
         }
-        s.pending[i].waited = s.pending[i].waited.saturating_add(1);
-        if s.pending[i].waited >= PENDING_MAX_STEPS {
+        if now.wrapping_sub(s.pending[i].since_ms) >= PENDING_MAX_MS {
             s.pending[i] = Pending::zero();
             s.admit_refused_timeout = s.admit_refused_timeout.saturating_add(1);
             // Never admitted on the assumption the identity is merely late.
@@ -547,7 +548,7 @@ unsafe fn service_pending(s: &mut ModuleState, sys: &SyscallTable) {
 
 /// Hold a request whose identity has not arrived: its path is already
 /// checked, so only the connection waits.
-fn hold(s: &mut ModuleState, conn: u32) {
+fn hold(s: &mut ModuleState, conn: u32, now: u32) {
     let Some(slot) = s.pending.iter().position(|p| !p.live) else {
         // No room to wait. The request is simply not answered here; wave's
         // own admission timeout closes it, which is a refusal.
@@ -555,9 +556,47 @@ fn hold(s: &mut ModuleState, conn: u32) {
     };
     s.pending[slot] = Pending {
         conn,
-        waited: 0,
+        since_ms: now,
         live: true,
     };
+}
+
+/// `dev_millis` as a wrapping 32-bit clock.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a wrapping clock keeps the low 32 bits"
+)]
+unsafe fn now_ms(sys: &SyscallTable) -> u32 {
+    dev_millis(sys) as u32
+}
+
+/// Arm the step that refuses the oldest held request when its wait runs
+/// out; an identity or a request arriving steps the module by itself, and
+/// a full output that held the refusal back steps it when it drains.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table.
+unsafe fn arm_wake(s: &ModuleState, sys: &SyscallTable, now: u32) {
+    let left = s
+        .pending
+        .iter()
+        .filter(|p| p.live)
+        .map(|p| PENDING_MAX_MS.saturating_sub(now.wrapping_sub(p.since_ms)))
+        .min();
+    match left {
+        Some(0) => {
+            if chan::can_write(sys, s.out_admit) {
+                dev_wake_self(sys);
+            }
+        }
+        Some(ms) => dev_wake_in(sys, ms.saturating_mul(1000)),
+        None => {}
+    }
 }
 
 /// Find a connection's latched identity.

@@ -88,6 +88,8 @@ const STORE_PATH: &[u8] = b"secrets/store.bin";
 
 /// WCET bound: requests handled per step.
 const MAX_REQS_PER_STEP: usize = 8;
+/// After a rewrite that failed, the wait before the next one starts.
+const PERSIST_RETRY_MS: u64 = 250;
 
 /// AEAD seal via the SDK's AES-256-GCM, in the fn-pointer shape
 /// `secret_record::AeadSealFn` expects.
@@ -170,6 +172,8 @@ struct ModuleState {
     persist_fd: i32,
     persist_total: usize,
     persist_off: usize,
+    /// `dev_millis` before which no owed rewrite starts: set after one fails.
+    persist_after_ms: u64,
     /// Boot load in flight: FD (-1 = not open) and bytes read so far.
     load_fd: i32,
     load_total: usize,
@@ -238,6 +242,7 @@ pub extern "C" fn module_new(
         s.persist_fd = -1;
         s.persist_total = 0;
         s.persist_off = 0;
+        s.persist_after_ms = 0;
         s.load_fd = -1;
         s.load_total = 0;
         s.records = [Record::zero(); MAX_RECORDS];
@@ -269,12 +274,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         if s.phase == PHASE_LOAD {
             // Load the store file before serving requests. On FS
-            // answer::RETRY this holds (requests backpressure) and retries.
-            return step_load(s, sys);
+            // answer::RETRY this holds (requests backpressure) and retries
+            // when the provider wakes it. Once loaded, the requests that
+            // waited are served in this same step.
+            let held = step_load(s, sys);
+            if s.phase == PHASE_LOAD {
+                return held;
+            }
         }
 
         // KEK updates first, so a same-step PUT uses the latest epoch.
-        drain_key_updates(s, sys);
+        let mut worked = drain_key_updates(s, sys);
 
         // Advance the store-file rewrite in flight, or start an owed one.
         step_persist(s, sys);
@@ -289,12 +299,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             }
             let (msg_type, plen) = chan::channel_read_msg(sys, s.in_requests, &mut s.msg_buf);
+            worked = true;
             if msg_type == 0 {
                 continue;
             }
             handle_request(s, sys, msg_type, plen as usize);
         }
 
+        // A budget's worth of requests may have left more, and a request may
+        // have owed a rewrite: both go in the next pass. A rewrite owed after
+        // a failure waits out its back-off.
+        if worked {
+            dev_wake_self(sys);
+        } else if s.dirty && !s.no_fs && s.persist_stage == PST_IDLE {
+            let now = dev_millis(sys);
+            if now >= s.persist_after_ms {
+                dev_wake_self(sys);
+            } else {
+                let ms = (s.persist_after_ms - now).min(PERSIST_RETRY_MS);
+                dev_wake_in(
+                    sys,
+                    u32::try_from(ms.saturating_mul(1000)).unwrap_or(u32::MAX),
+                );
+            }
+        }
         StepReturn::Continue
     }
 }
@@ -304,21 +332,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// Drain `key_update`, keeping the latest MSG_KEY_EPOCH
 /// (`[epoch u32 LE][kek 32B]`).
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut ModuleState` and supply a valid
 /// `&SyscallTable` whose function pointers reach live kernel routines
 /// per the module ABI in `fluxor_abi`.
-unsafe fn drain_key_updates(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key_updates(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key_update < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key_update) {
             break;
         }
         let mut buf = [0u8; 64];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key_update, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_KEY_EPOCH || (plen as usize) < 36 {
             continue;
         }
@@ -326,6 +358,7 @@ unsafe fn drain_key_updates(s: &mut ModuleState, sys: &SyscallTable) {
         s.kek.copy_from_slice(&buf[4..36]);
         s.has_kek = true;
     }
+    read
 }
 
 /// Next unique nonce for the current KEK: `[epoch u32 LE][ctr u64 LE]`.
@@ -997,6 +1030,7 @@ unsafe fn persist_end(s: &mut ModuleState, sys: &SyscallTable, retry: bool) {
     s.persist_stage = PST_IDLE;
     if retry {
         s.dirty = true;
+        s.persist_after_ms = dev_millis(sys).saturating_add(PERSIST_RETRY_MS);
     }
 }
 
@@ -1021,7 +1055,7 @@ unsafe fn step_persist(s: &mut ModuleState, sys: &SyscallTable) {
     loop {
         match s.persist_stage {
             PST_IDLE => {
-                if !s.dirty {
+                if !s.dirty || dev_millis(sys) < s.persist_after_ms {
                     return;
                 }
                 s.persist_total = build_image(s);

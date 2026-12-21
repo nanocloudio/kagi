@@ -48,6 +48,9 @@ pub mod b64;
 pub mod carrier_auth;
 #[path = "../../common/chan.rs"]
 pub mod chan;
+#[path = "../../common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/exchange_peer.rs"]
 pub mod exchange_peer;
 #[path = "../../common/issuer_key.rs"]
@@ -195,6 +198,10 @@ struct ModuleHost<'a> {
     out_responses: i32,
     out_ledger: i32,
     outbox: &'a mut ExchangeOutbox,
+    /// The answer a record `out_responses` can never carry was refused with
+    /// this step; 0 when none was. Nothing more is sent once it is set, and
+    /// the step fails with it.
+    refused: i32,
     out: &'a mut [u8; x::RECORD_MAX],
 }
 
@@ -240,6 +247,55 @@ fn actor(c: carrier_auth::Caller, domain: &[u8], local: bool) -> Option<ag::Acto
         domain: ag::domain_hash(sha256_into, domain).ok()?,
         local,
     })
+}
+
+impl ModuleHost<'_> {
+    /// Whether nothing more may be written: an answer is still held, or one
+    /// was refused.
+    fn blocked(&self) -> bool {
+        self.refused != 0 || self.outbox.holding()
+    }
+
+    /// Place a held answer: true when the outbox is clear. One that can never
+    /// land is recorded in `refused`, and reads as not clear.
+    ///
+    /// # Safety
+    ///
+    /// `sys` is the live syscall table.
+    unsafe fn free(&mut self) -> bool {
+        if self.refused != 0 {
+            return false;
+        }
+        match self
+            .outbox
+            .flush(self.sys, self.out_responses, &self.out[..])
+        {
+            Ok(clear) => clear,
+            Err(rc) => {
+                self.refused = rc;
+                false
+            }
+        }
+    }
+
+    /// Offer the `n`-byte answer staged in `out`: placed now, or held for the
+    /// next [`ModuleHost::free`]. One that can never land is recorded in
+    /// `refused`, and nothing more is sent.
+    ///
+    /// # Safety
+    ///
+    /// As [`ModuleHost::free`]; `out` holds the record until it is placed.
+    unsafe fn offer(&mut self, n: usize) {
+        if self.refused != 0 {
+            return;
+        }
+        if let Err(rc) = self
+            .outbox
+            .send(self.sys, self.out_responses, &self.out[..], n)
+        {
+            self.refused = rc;
+        }
+    }
 }
 
 impl svc::Host for ModuleHost<'_> {
@@ -355,12 +411,7 @@ impl svc::Host for ModuleHost<'_> {
 
     fn answer(&mut self, caller: &svc::Caller, frame: &[u8]) -> bool {
         // SAFETY: `sys` is the live syscall table this host was built with.
-        if self.out_responses < 0
-            || !unsafe {
-                self.outbox
-                    .flush(self.sys, self.out_responses, &self.out[..])
-            }
-        {
+        if self.out_responses < 0 || !unsafe { self.free() } {
             return false;
         }
         let id = ExchangeId(*caller);
@@ -374,10 +425,7 @@ impl svc::Host for ModuleHost<'_> {
             return false;
         };
         // SAFETY: as above.
-        unsafe {
-            self.outbox
-                .send(self.sys, self.out_responses, &self.out[..], n)
-        };
+        unsafe { self.offer(n) };
         true
     }
 }
@@ -504,13 +552,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
 
-        drain_key(s, sys);
-        drain_ca_key(s, sys);
-        drain_federation(s, sys);
+        let mut worked = drain_key(s, sys);
+        worked |= drain_ca_key(s, sys);
+        worked |= drain_federation(s, sys);
         announce_key(s, sys);
 
-        if !s.outbox.flush(sys, s.out_responses, &s.out) {
-            return StepReturn::Continue;
+        match s.outbox.flush(sys, s.out_responses, &s.out) {
+            Ok(true) => {}
+            Ok(false) => {
+                return if worked {
+                    StepReturn::Burst
+                } else {
+                    StepReturn::Continue
+                };
+            }
+            // An answer the response port can never carry: holding it would
+            // wait for a drain that cannot help.
+            Err(rc) => return StepReturn::error(rc),
         }
 
         let ModuleState {
@@ -550,12 +608,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             out_responses: *out_responses,
             out_ledger: *out_ledger,
             outbox,
+            refused: 0,
             out,
         };
-        let mut worked = false;
 
         for _ in 0..MAX_LEDGER_PER_STEP {
-            if host.outbox.holding() || !chan::can_read(sys, *in_ledger) {
+            if host.blocked() || !chan::can_read(sys, *in_ledger) {
                 break;
             }
             let (t, n) = chan::channel_read_msg(sys, *in_ledger, buf);
@@ -566,7 +624,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             service.on_ledger(&mut host, t, buf.get(..usize::from(n)).unwrap_or(&[]));
         }
         for _ in 0..MAX_REQUESTS_PER_STEP {
-            if host.outbox.holding() || !chan::can_read(sys, *in_requests) {
+            if host.blocked() || !chan::can_read(sys, *in_requests) {
                 break;
             }
             let n = (sys.channel_read)(*in_requests, record.as_mut_ptr(), record.len());
@@ -579,7 +637,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let outcome = requests.accept(bytes);
             if let Some((id, grant)) = requests.take_grant() {
                 if let Some(len) = x::write_credit(&id, grant, &mut host.out[..]) {
-                    host.outbox.send(sys, *out_responses, &host.out[..], len);
+                    host.offer(len);
                 }
             }
             if let Some((id, why)) = requests.take_refusal() {
@@ -614,14 +672,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 _ => answer_status(&mut host, &id, http::status::BAD_REQUEST),
             }
         }
-        if !host.outbox.holding() {
+        if !host.blocked() {
             service.tick(&mut host);
         }
-        if worked {
-            StepReturn::Burst
-        } else {
-            StepReturn::Continue
+        // An answer the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if host.refused != 0 {
+            return StepReturn::error(host.refused);
         }
+        if worked {
+            return StepReturn::Burst;
+        }
+        // A held answer goes when its channel drains; until then nothing
+        // expires, so no deadline is armed for it.
+        if !host.outbox.holding() {
+            let mut wake = Wake::new(dev_millis(sys));
+            let wall = svc::Host::now_ms(&mut host);
+            if let (true, Some(at)) = (wall != 0, service.next_tick_ms()) {
+                wake.within(at.saturating_sub(wall));
+            }
+            wake.arm(sys);
+        }
+        StepReturn::Continue
     }
 }
 
@@ -630,43 +702,47 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// `host.sys` is the live syscall table.
 unsafe fn answer_status(host: &mut ModuleHost<'_>, id: &ExchangeId, status: u16) {
     if let Some(n) = typed_exchange::write_status(id, status, &mut host.out[..]) {
-        host.outbox
-            .send(host.sys, host.out_responses, &host.out[..], n);
+        host.offer(n);
     }
 }
 
 /// Take the ATTACHMENT_GRANT signing key from a `MSG_KEY_ADD`.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live syscall table.
-unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key < 0 {
-        return;
+        return false;
     }
     if s.key_pending.is_held() {
         let mut held = [0u8; issuer_key::KEY_RECORD_MAX];
         let n = s.key_pending.take(&mut held);
         if take_key_record(s, sys, &held[..n]) {
             s.key_pending.hold(&held[..n]);
-            return;
+            return false;
         }
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key) {
             break;
         }
         let mut buf = [0u8; 256];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_KEY_ADD {
             continue;
         }
         let payload = &buf[..usize::from(plen)];
         if take_key_record(s, sys, payload) {
             s.key_pending.hold(payload);
-            return;
+            return true;
         }
     }
+    read
 }
 
 /// # Safety
@@ -698,19 +774,23 @@ unsafe fn take_key_record(s: &mut ModuleState, sys: &SyscallTable, payload: &[u8
 
 /// The authority's key, from the VERIFY `MSG_KEY_ADD` its CA announces.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// As `drain_key`.
-unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_ca_key < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_ca_key) {
             break;
         }
         let mut buf = [0u8; 512];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_ca_key, &mut buf);
+        read = true;
         if msg_type != auth_wire::MSG_KEY_ADD {
             continue;
         }
@@ -730,25 +810,30 @@ unsafe fn drain_ca_key(s: &mut ModuleState, sys: &SyscallTable) {
         s.anchor = anchor;
         s.anchor_len = u8::try_from(n).unwrap_or(0);
     }
+    read
 }
 
 /// Pin federated trust domains from VERIFY `MSG_KEY_ADD` records whose
 /// `issuer` is the domain's name: a record for a domain already pinned
 /// replaces its key (a rotation); `MSG_KEY_REMOVE` naming it unpins it.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// As `drain_key`.
-unsafe fn drain_federation(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_federation(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_federation < 0 {
-        return;
+        return false;
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_federation) {
             break;
         }
         let mut buf = [0u8; 512];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_federation, &mut buf);
+        read = true;
         let payload = &buf[..usize::from(plen)];
         match msg_type {
             auth_wire::MSG_KEY_ADD => {
@@ -802,6 +887,7 @@ unsafe fn drain_federation(s: &mut ModuleState, sys: &SyscallTable) {
             _ => {}
         }
     }
+    read
 }
 
 /// # Safety

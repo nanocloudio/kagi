@@ -248,6 +248,10 @@ struct ModuleState {
     /// The one call owed to admission, and the one owed to the mint.
     admit_outbox: ExchangeOutbox,
     mint_outbox: ExchangeOutbox,
+    /// The answer a record one of the three can never carry was refused
+    /// with; 0 when none was. Nothing more is sent once it is set, and the
+    /// step fails with it.
+    refused: i32,
 
     buf: [u8; x::RECORD_MAX],
     out: [u8; x::RECORD_MAX],
@@ -332,6 +336,7 @@ pub extern "C" fn module_new(
         s.mint_down = false;
         s.admit_outbox = ExchangeOutbox::new();
         s.mint_outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.pending = [Pending::zero(); MAX_IN_FLIGHT];
         s.out_admit = dev_channel_port(sys, 1, 2);
         s.in_admit = dev_channel_port(sys, 0, 3);
@@ -399,7 +404,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // body only up to what this endpoint has granted.
             if let Some((gid, bytes)) = s.exch.take_grant() {
                 if let Some(n) = http_endpoint::write_grant(&gid, bytes, &mut s.out) {
-                    s.outbox.send(sys, s.out_responses, &s.out, n);
+                    offer(
+                        &mut s.refused,
+                        &mut s.outbox,
+                        sys,
+                        s.out_responses,
+                        &s.out,
+                        n,
+                    );
                 }
             }
             // A refusal is still a decision, and the caller is owed it: an
@@ -421,6 +433,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // A record a port can never carry: holding it would wait for a drain
+        // that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
         if worked {
             StepReturn::Burst
         } else {
@@ -435,9 +452,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 ///
 /// Caller holds an exclusive `&mut ModuleState` and a live `SyscallTable`.
 unsafe fn clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    let answers = s.outbox.flush(sys, s.out_responses, &s.out);
-    let admits = s.admit_outbox.flush(sys, s.out_admit, &s.admit_buf);
-    let mints = s.mint_outbox.flush(sys, s.out_mint, &s.mint_buf);
+    let answers = answers_clear(s, sys);
+    let admits = placed(
+        &mut s.refused,
+        &mut s.admit_outbox,
+        sys,
+        s.out_admit,
+        &s.admit_buf,
+    );
+    let mints = placed(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+    );
     answers && admits && mints
 }
 
@@ -452,15 +481,70 @@ unsafe fn clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
 /// module to read — which it would not do until the call had gone. Each waits
 /// on the next, and the token path stays wedged for as long as the graph runs.
 unsafe fn answers_clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
-    s.outbox.flush(sys, s.out_responses, &s.out)
+    placed(&mut s.refused, &mut s.outbox, sys, s.out_responses, &s.out)
 }
 
 /// The answers outbox and the mint-call outbox, both clear: room for what an
 /// admission's answer can produce.
 unsafe fn answers_and_mints_clear(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let answers = answers_clear(s, sys);
-    let mints = s.mint_outbox.flush(sys, s.out_mint, &s.mint_buf);
+    let mints = placed(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+    );
     answers && mints
+}
+
+/// Place what `outbox` holds on `chan`: true when it is clear. A held record
+/// that can never land is recorded in `refused`; once one is, nothing reads
+/// as clear, so nothing is written behind it.
+///
+/// # Safety
+///
+/// `sys` is the live syscall table and `buf` still holds the staged record.
+unsafe fn placed(
+    refused: &mut i32,
+    outbox: &mut ExchangeOutbox,
+    sys: &SyscallTable,
+    chan: i32,
+    buf: &[u8],
+) -> bool {
+    if *refused != 0 {
+        return false;
+    }
+    match outbox.flush(sys, chan, buf) {
+        Ok(clear) => clear,
+        Err(rc) => {
+            *refused = rc;
+            false
+        }
+    }
+}
+
+/// Offer the `n`-byte record staged in `buf` on `chan`: placed now, or held
+/// for [`placed`]. One that can never land is recorded in `refused`, and
+/// nothing more is sent.
+///
+/// # Safety
+///
+/// As [`placed`].
+unsafe fn offer(
+    refused: &mut i32,
+    outbox: &mut ExchangeOutbox,
+    sys: &SyscallTable,
+    chan: i32,
+    buf: &[u8],
+    n: usize,
+) {
+    if *refused != 0 {
+        return;
+    }
+    if let Err(rc) = outbox.send(sys, chan, buf, n) {
+        *refused = rc;
+    }
 }
 
 /// Open a call: the next id on `port`.
@@ -750,7 +834,14 @@ unsafe fn handle_request(s: &mut ModuleState, sys: &SyscallTable, at: usize) {
         return;
     };
     // Placed now or held for the next step: the call is owed either way.
-    s.admit_outbox.send(sys, s.out_admit, &s.admit_buf, n);
+    offer(
+        &mut s.refused,
+        &mut s.admit_outbox,
+        sys,
+        s.out_admit,
+        &s.admit_buf,
+        n,
+    );
     entry.live = true;
     s.pending[index] = entry;
 }
@@ -935,7 +1026,14 @@ unsafe fn dispatch_mint(s: &mut ModuleState, sys: &SyscallTable, entry: &Pending
         return;
     };
     // Placed now or held for the next step: the call is owed either way.
-    s.mint_outbox.send(sys, s.out_mint, &s.mint_buf, n);
+    offer(
+        &mut s.refused,
+        &mut s.mint_outbox,
+        sys,
+        s.out_mint,
+        &s.mint_buf,
+        n,
+    );
     let mut next = *entry;
     next.stage = STAGE_MINT;
     next.call = call;
@@ -1174,7 +1272,14 @@ unsafe fn respond(
     else {
         return;
     };
-    s.outbox.send(sys, s.out_responses, &s.out, total);
+    offer(
+        &mut s.refused,
+        &mut s.outbox,
+        sys,
+        s.out_responses,
+        &s.out,
+        total,
+    );
 }
 
 #[no_mangle]

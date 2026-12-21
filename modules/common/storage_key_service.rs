@@ -1072,6 +1072,18 @@ impl Service {
         };
         finish(&mut cx, op, Err(refusal));
     }
+
+    /// When [`Self::tick`] next has an operation to expire, on the clock
+    /// [`Host::now_ms`] reads: `None` while no operation waits. A challenge
+    /// past its expiry is refused when presented, so none is waited for.
+    #[must_use]
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        self.ops
+            .iter()
+            .filter(|op| op.live)
+            .map(|op| op.deadline_ms)
+            .min()
+    }
 }
 
 impl Default for Service {

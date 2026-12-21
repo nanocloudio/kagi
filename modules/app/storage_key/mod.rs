@@ -57,6 +57,9 @@ pub mod auth_wire;
 pub mod b64;
 #[path = "../../common/chan.rs"]
 pub mod chan;
+#[path = "../../common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/exchange_peer.rs"]
 pub mod exchange_peer;
 #[path = "../../common/issuer_key.rs"]
@@ -174,9 +177,62 @@ struct ModuleHost<'a> {
     scratch: &'a mut [u8],
     out_responses: i32,
     outbox: &'a mut ExchangeOutbox,
+    /// The answer a record `out_responses` can never carry was refused with
+    /// this step; 0 when none was. Nothing more is sent once it is set, and
+    /// the step fails with it.
+    refused: i32,
     out: &'a mut [u8; x::RECORD_MAX],
     out_ledger: i32,
     out_custodian: i32,
+}
+
+impl ModuleHost<'_> {
+    /// Whether nothing more may be written: an answer is still held, or one
+    /// was refused.
+    fn blocked(&self) -> bool {
+        self.refused != 0 || self.outbox.holding()
+    }
+
+    /// Place a held answer: true when the outbox is clear. One that can never
+    /// land is recorded in `refused`, and reads as not clear.
+    ///
+    /// # Safety
+    ///
+    /// `sys` is the live syscall table.
+    unsafe fn free(&mut self) -> bool {
+        if self.refused != 0 {
+            return false;
+        }
+        match self
+            .outbox
+            .flush(self.sys, self.out_responses, &self.out[..])
+        {
+            Ok(clear) => clear,
+            Err(rc) => {
+                self.refused = rc;
+                false
+            }
+        }
+    }
+
+    /// Offer the `n`-byte answer staged in `out`: placed now, or held for the
+    /// next [`ModuleHost::free`]. One that can never land is recorded in
+    /// `refused`, and nothing more is sent.
+    ///
+    /// # Safety
+    ///
+    /// As [`ModuleHost::free`]; `out` holds the record until it is placed.
+    unsafe fn offer(&mut self, n: usize) {
+        if self.refused != 0 {
+            return;
+        }
+        if let Err(rc) = self
+            .outbox
+            .send(self.sys, self.out_responses, &self.out[..], n)
+        {
+            self.refused = rc;
+        }
+    }
 }
 
 impl svc::Host for ModuleHost<'_> {
@@ -261,12 +317,7 @@ impl svc::Host for ModuleHost<'_> {
         // still held, after a last attempt to place it, is not written over
         // it: the service counts it unanswered rather than this losing two.
         // SAFETY: `sys` is the live syscall table this host was built with.
-        if self.out_responses < 0
-            || !unsafe {
-                self.outbox
-                    .flush(self.sys, self.out_responses, &self.out[..])
-            }
-        {
+        if self.out_responses < 0 || !unsafe { self.free() } {
             return false;
         }
         let id = ExchangeId(*caller);
@@ -282,10 +333,7 @@ impl svc::Host for ModuleHost<'_> {
             return false;
         };
         // SAFETY: as above; `out` holds the record until it is placed.
-        unsafe {
-            self.outbox
-                .send(self.sys, self.out_responses, &self.out[..], n)
-        };
+        unsafe { self.offer(n) };
         true
     }
 
@@ -320,8 +368,7 @@ impl svc::Host for ModuleHost<'_> {
 /// `host.sys` is the live syscall table.
 unsafe fn answer_status(host: &mut ModuleHost<'_>, id: &ExchangeId, status: u16) {
     if let Some(n) = typed_exchange::write_status(id, status, &mut host.out[..]) {
-        host.outbox
-            .send(host.sys, host.out_responses, &host.out[..], n);
+        host.offer(n);
     }
 }
 
@@ -464,14 +511,24 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
 
-        drain_key(s, sys);
+        let mut worked = drain_key(s, sys);
         announce_key(s, sys);
 
         // What is owed goes out first, and nothing new is read until it has:
         // a record taken and then answered into a full channel would be
         // answered with silence.
-        if !s.outbox.flush(sys, s.out_responses, &s.out) {
-            return StepReturn::Continue;
+        match s.outbox.flush(sys, s.out_responses, &s.out) {
+            Ok(true) => {}
+            Ok(false) => {
+                return if worked {
+                    StepReturn::Burst
+                } else {
+                    StepReturn::Continue
+                };
+            }
+            // An answer the response port can never carry: holding it would
+            // wait for a drain that cannot help.
+            Err(rc) => return StepReturn::error(rc),
         }
 
         let ModuleState {
@@ -499,18 +556,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             scratch: sign_scratch,
             out_responses: *out_responses,
             outbox,
+            refused: 0,
             out,
             out_ledger: *out_ledger,
             out_custodian: *out_custodian,
         };
-        let mut worked = false;
 
         // Answers first: each frees or advances an operation, so a request
         // in the same step may take the slot it vacated.
         // Every record read below ends in at most one answer, and one is
         // placed or held at a time: nothing is read while one is held.
         for _ in 0..MAX_LEDGER_PER_STEP {
-            if host.outbox.holding() || !chan::can_read(sys, *in_ledger) {
+            if host.blocked() || !chan::can_read(sys, *in_ledger) {
                 break;
             }
             let (t, n) = chan::channel_read_msg(sys, *in_ledger, buf);
@@ -521,7 +578,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             service.on_ledger(&mut host, t, buf.get(..usize::from(n)).unwrap_or(&[]));
         }
         for _ in 0..MAX_CUSTODIAN_PER_STEP {
-            if host.outbox.holding() || !chan::can_read(sys, *in_custodian) {
+            if host.blocked() || !chan::can_read(sys, *in_custodian) {
                 break;
             }
             let (t, n) = chan::channel_read_msg(sys, *in_custodian, buf);
@@ -534,7 +591,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         for _ in 0..MAX_REQUESTS_PER_STEP {
-            if host.outbox.holding() || !chan::can_read(sys, *in_requests) {
+            if host.blocked() || !chan::can_read(sys, *in_requests) {
                 break;
             }
             let n = (sys.channel_read)(*in_requests, record.as_mut_ptr(), record.len());
@@ -548,7 +605,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // (once whole) an answer.
             if let Some((id, bytes)) = requests.take_grant() {
                 if let Some(len) = x::write_credit(&id, bytes, &mut host.out[..]) {
-                    host.outbox.send(sys, *out_responses, &host.out[..], len);
+                    host.offer(len);
                 }
             }
             if let Some((id, why)) = requests.take_refusal() {
@@ -586,41 +643,59 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 _ => answer_status(&mut host, &id, http::status::BAD_REQUEST),
             }
         }
-        if !host.outbox.holding() {
+        if !host.blocked() {
             service.tick(&mut host);
+        }
+        // An answer the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if host.refused != 0 {
+            return StepReturn::error(host.refused);
         }
 
         if worked {
-            StepReturn::Burst
-        } else {
-            StepReturn::Continue
+            return StepReturn::Burst;
         }
+        // A held answer goes when its channel drains; until then nothing
+        // expires, so no deadline is armed for it.
+        if !host.outbox.holding() {
+            let mut wake = Wake::new(dev_millis(sys));
+            let wall = svc::Host::now_ms(&mut host);
+            if let (true, Some(at)) = (wall != 0, service.next_tick_ms()) {
+                wake.within(at.saturating_sub(wall));
+            }
+            wake.arm(sys);
+        }
+        StepReturn::Continue
     }
 }
 
 /// Take the storage-grant signing key from a `MSG_KEY_ADD`.
 ///
+/// True when it read a record: the step then runs again for what is left.
+///
 /// # Safety
 ///
 /// Caller must hold an exclusive `&mut ModuleState` and a live syscall table.
-unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.in_key < 0 {
-        return;
+        return false;
     }
     if s.key_pending.is_held() {
         let mut held = [0u8; issuer_key::KEY_RECORD_MAX];
         let n = s.key_pending.take(&mut held);
         if take_key_record(s, sys, &held[..n]) {
             s.key_pending.hold(&held[..n]);
-            return;
+            return false;
         }
     }
+    let mut read = false;
     for _ in 0..4 {
         if !chan::can_read(sys, s.in_key) {
             break;
         }
         let mut buf = [0u8; 256];
         let (msg_type, plen) = chan::channel_read_msg(sys, s.in_key, &mut buf);
+        read = true;
         let payload = &buf[..usize::from(plen)];
         // The channel carries the whole issuer keyset; this module signs one
         // profile and takes only that profile's signing record.
@@ -629,9 +704,10 @@ unsafe fn drain_key(s: &mut ModuleState, sys: &SyscallTable) {
         }
         if take_key_record(s, sys, payload) {
             s.key_pending.hold(payload);
-            return;
+            return true;
         }
     }
+    read
 }
 
 /// Act on one key ADD record. True when the vault could not open its key

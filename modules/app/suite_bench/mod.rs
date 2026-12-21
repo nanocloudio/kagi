@@ -64,11 +64,12 @@ const SUITES: [u16; 5] = [
 /// and max mean something.
 const WINDOW: u32 = 16;
 
-/// Visits between two retry-and-beat attempts of the same dead suite.
-/// A dead suite is visited once per rotation cycle (seconds at the bench
-/// tick with live suites measuring), so every visit is already a walking
-/// pace the transport survives.
-const DEAD_BEAT_EVERY: u32 = 32;
+/// Least time, in ms, between two retry-and-beat attempts of the same dead
+/// suite. A dead suite is visited once per rotation cycle (seconds with live
+/// suites measuring), so then every visit retries; with every suite dead the
+/// rotation visits each one per few steps, and this is the walking pace the
+/// transport survives.
+const DEAD_RETRY_MS: u64 = 1000;
 
 /// Ops per suite.
 const OP_SIGN: u8 = 0;
@@ -123,11 +124,12 @@ struct ModuleState {
     /// Open attempts per suite, so a recovery beat can say how many tries
     /// the cold-boot transient cost.
     open_tries: [u32; SUITES.len()],
-    /// Dead-suite beats are throttled to one per `DEAD_BEAT_EVERY` visits:
-    /// an unthrottled fail beat per step floods the debug-to-net transport
-    /// (observed as `log_net: dropped` and truncated lines) and the drops
-    /// eat the very diagnosis the beat carries.
-    dead_visits: [u32; SUITES.len()],
+    /// `dev_millis` before which a dead suite is not retried: its beats are
+    /// throttled to one per `DEAD_RETRY_MS`, because an unthrottled fail beat
+    /// per step floods the debug-to-net transport (observed as `log_net:
+    /// dropped` and truncated lines) and the drops eat the very diagnosis the
+    /// beat carries.
+    dead_retry_at_ms: [u64; SUITES.len()],
 
     /// Rotation position.
     suite_idx: usize,
@@ -185,7 +187,7 @@ pub extern "C" fn module_new(
         // this platform runs. Opening at construction keeps generation cost
         // out of the step measurements.
         s.open_rc = [0; SUITES.len()];
-        s.dead_visits = [0; SUITES.len()];
+        s.dead_retry_at_ms = [dev_millis(sys).saturating_add(DEAD_RETRY_MS); SUITES.len()];
         s.open_tries = [1; SUITES.len()];
         for (i, &suite) in SUITES.iter().enumerate() {
             let mut label = *b"bench-s0";
@@ -380,11 +382,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // at cold boot (rc=-1, a different suite each boot). Whether a
             // retry recovers is itself a measurement: a transient means any
             // issuer module refusing construction on a failed open would
-            // refuse a whole boot for a warm-up condition. (`% EVERY == 0`
-            // post-increment — an earlier `== 1` spelling never fired at
-            // EVERY=1, x % 1 being always 0, and silenced two rig runs.)
-            s.dead_visits[i] = s.dead_visits[i].wrapping_add(1);
-            if s.dead_visits[i].is_multiple_of(DEAD_BEAT_EVERY) {
+            // refuse a whole boot for a warm-up condition.
+            let now = dev_millis(sys);
+            if now >= s.dead_retry_at_ms[i] {
+                s.dead_retry_at_ms[i] = now.saturating_add(DEAD_RETRY_MS);
                 let mut label = *b"bench-s0";
                 label[7] += suite as u8;
                 s.open_ok[i] = s.keys[i].open(sys, suite, &label);

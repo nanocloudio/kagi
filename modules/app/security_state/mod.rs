@@ -508,6 +508,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        let mut worked = false;
         for _ in 0..MAX_REQS_PER_STEP {
             if !chan::can_read(sys, s.in_requests) {
                 break;
@@ -518,15 +519,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             }
             let (msg_type, plen) = chan::channel_read_msg(sys, s.in_requests, &mut s.msg_buf);
+            worked = true;
             if msg_type == 0 {
                 continue;
             }
             handle_request(s, sys, msg_type, plen as usize);
             // A write or read that has to wait holds the buffers the next
             // request would be decoded into: stop draining until it answers.
+            // The provider that answered "later" steps this module again.
             if s.write_pending.live || s.read_pending.live() {
-                break;
+                return StepReturn::Continue;
             }
+        }
+        // A budget's worth was taken: what is left goes in the next pass.
+        if worked {
+            dev_wake_self(sys);
         }
         StepReturn::Continue
     }
@@ -1054,8 +1061,9 @@ unsafe fn issue_write(s: &mut ModuleState, sys: &SyscallTable, p: WritePending) 
     match abi::contracts::storage::object::write_answer(rc) {
         abi::contracts::storage::object::WriteAnswer::Pending => {
             // No reply: the caller is owed exactly one, and this write has
-            // not earned it yet. `module_step` asks again next step and the
-            // request buffers stay untouched until it does.
+            // not earned it yet. The provider steps this module again once it
+            // can decide; `module_step` then asks again, and the request
+            // buffers stay untouched until it does.
             s.write_pending = p;
             s.state_pending = s.state_pending.saturating_add(1);
         }

@@ -39,8 +39,9 @@ const ARGV_MAX: usize = 16384;
 const FIELDS_BUF: usize = 16384;
 const OUT_MAX: usize = 8192;
 const ERR_MAX: usize = 1024;
-/// Steps to wait for argv: none is ever written for a run given none.
-const ARGV_WAIT: u32 = 2000;
+/// How long, in ms, to wait for argv: none is ever written for a run given
+/// none.
+const ARGV_WAIT_MS: u64 = 2000;
 
 // What a person may see without asking twice.
 fluxor_rt::name_table!(PLAIN_FIELDS = [b"host", b"port", b"username"]);
@@ -100,7 +101,8 @@ struct State {
     stderr: i32,
     exit: i32,
     at: At,
-    waited: u32,
+    /// `dev_millis` when the wait for argv began; 0 before the first step.
+    argv_since_ms: u64,
     argv_len: usize,
     /// The argument `store` is at, and whether its prompt is out.
     arg: usize,
@@ -757,8 +759,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // SAFETY: `argv` is this module's own, `ARGV_MAX` bytes.
         let n = unsafe { (s.sys().channel_read)(s.args, s.argv.as_mut_ptr(), ARGV_MAX) };
         if n <= 0 {
-            s.waited += 1;
-            if s.waited < ARGV_WAIT {
+            // SAFETY: the kernel's table.
+            let now = unsafe { dev_millis(s.sys()) };
+            if s.argv_since_ms == 0 {
+                s.argv_since_ms = now.max(1);
+            }
+            let waited = now.saturating_sub(s.argv_since_ms);
+            if waited < ARGV_WAIT_MS {
+                // The argv record steps the module; this ends the wait for
+                // a run given none.
+                let us = (ARGV_WAIT_MS - waited).saturating_mul(1000);
+                // SAFETY: the kernel's table.
+                unsafe { dev_wake_in(s.sys(), u32::try_from(us).unwrap_or(u32::MAX)) };
                 return StepReturn::Continue;
             }
         }
